@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -519,6 +520,15 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
+		// 账号级「不参与任务」（issue #437）：企业账号没有个人成长体系，签到恒
+		// 400/10001；它在池里照常转发，但成长任务都不该再打它。token 保活是例外
+		// ——不续期的话「只转发」的账号两个月后必然 401（2026-11-28 审查）。
+		if a.SkipTasks {
+			oc.Status, oc.Detail = CheckinSkipped, "skip_tasks"
+			skipN++
+			out = append(out, oc)
+			continue
+		}
 		// D4 门控：realm=global 账号无签到体系/任务中心，直接跳过（不发起任何上游调用，避免风控）。
 		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
 		// 按 CN 处理——这是 D5 逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
@@ -663,6 +673,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.AccessTokenValue() == "" {
 			continue
+		}
+		if a.SkipTasks {
+			continue // 账号级「只转发、不跑任务」（issue #437）
 		}
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。
@@ -888,10 +901,99 @@ func (s *Scheduler) markRewardClaimed(uid string) {
 	s.rewardClaimed[uid] = travelDay(time.Now())
 }
 
-// RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
+// keepaliveRefreshWindow 保活只刷「AT 剩余有效期小于该窗口」的号。
+//
+// 为什么需要这道闸：refresh 响应实测 expiresIn=5184000 秒 = **60 天**
+// （internal/upstream/client.go 的 preserveExpiry 分支，client.go:1215-1222），
+// 而旧行为每天都把全池号刷一遍 —— 每个令牌一生要打 60 倍于必要的刷新请求，且 30+ 个号
+// 集中在同一分钟刷新，正是上游判「过频」的直接诱因（v2.11.12 #413 的 429 提示）。
+//
+// 旧注释把后果写成「429 → AT 过期 → 网关 401 → 大批账号同时 401」，这条因果链在代码里
+// 没有依据：刷新失败不会让已签发的 AT 提前失效（ExpiresAt 只在 RefreshToken **成功**
+// 时写回，见 client.go 的写回段），而纯 401 另有 ErrAuthRejected 分类
+// （client.go:51-59），与 429 无因果关系。闸门的真实收益是：把刷新量从 30+/天 降到
+// 临近到期的 0~3/天，减少无谓的 token 轮换与上游限流/风控暴露，并让 keepalive 日志
+// 不再被 429 噪声淹没。
+const keepaliveRefreshWindow = 72 * time.Hour
+
+// keepaliveMaxRefreshAge 即使 AT 还很久，也至少每 14 天刷新一次。
+//
+// 为什么需要它：一次 refresh 会**同时轮换 refresh-token**（client.go 的写回段把
+// accessToken 与 refreshToken 一起更新，上游实测两者一起 rotate）。旧行为每天全刷
+// 顺带完成轮换；只按 72h 窗口刷，一个 60 天有效期的号会连续 ~57 天不动 RT。上游对 RT
+// 的服务端有效期 / 撤销策略不公开，长期不轮换的风险不可控，故用 14 天上限兜底：每号
+// 每个令牌生命周期的刷新次数从 ~60 次降到 ~4 次，又不让 RT 长期停滞。
+//
+// 「上次刷新时间」用 auth 文件 mtime 近似：上游刷新成功后 SaveAtomic 原子重写该文件
+// （auth.go SaveAtomic），管理端的定时续期（server/services/renew.py →
+// tencent.update_auth_tokens）与重新导入同样是整份重写 —— 任何一次刷新都会前移 mtime，
+// 与面板「令牌签发时间」的 mtime 回落口径一致（server/services/wb2api.py
+// list_auth_accounts）。非刷新的写入也会前移 mtime，那只会推迟轮换、不会跳过 72h
+// 到期闸门，AT 仍然不会过期；反过来 SaveAtomic 失败时 mtime 不前移，该号会在下一轮
+// keepalive 再试一次 —— keepalive 默认一天一轮，频次与旧行为持平，不会形成洪峰。
+//
+// 不新增 last_refresh 持久化字段的理由：auth 文件会被上游 SaveAtomic / 登录流程与
+// 管理端 write_auth_file 整份重建（只有 update_auth_tokens 保留未知键），新增字段在
+// 任一条写路径上都可能被静默丢掉；mtime 是两侧都天然维护、不会丢的共同信号。
+const keepaliveMaxRefreshAge = 14 * 24 * time.Hour
+
+// keepaliveUnknownExpiryGap expiresAt<=0（到期未知）的存量账号的兜底刷新间隔。
+//
+// NeedsRefresh 对 ExpiresAt<=0 恒为 true（auth.go NeedsRefresh），直接沿用就是
+// 「每轮 keepalive 都刷」：管理端导入对没有到期信息的导出会写 expiresAt=0
+// （server/routers/accounts.py:73-79，不臆造到期时间），存量里一定有这类号，闸门对
+// 它们等于没生效。这类号按「上次刷新（auth 文件 mtime）+ 24h」兜底：一天最多刷一次；
+// 刷新成功后上游返回的 expiresIn 会把 ExpiresAt 写成真实值，账号随即回到正常闸门。
+const keepaliveUnknownExpiryGap = 24 * time.Hour
+
+// authLastWrite 返回账号 auth 文件的最后写入时刻（≈ 最近一次刷新时刻）。
+// FilePath 为空或 stat 失败返回 ok=false，调用方按「无法判断上次刷新」处理。
+func authLastWrite(a *auth.Auth) (time.Time, bool) {
+	if a == nil || a.FilePath == "" {
+		return time.Time{}, false
+	}
+	fi, err := os.Stat(a.FilePath)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return fi.ModTime(), true
+}
+
+// keepaliveRefreshDue 报告本轮保活是否需要刷新该账号（now 由调用方传入，便于测试）。
+//
+// 三条判据，任一成立即刷：
+//  1. AT 剩余有效期 < keepaliveRefreshWindow（包含已过期）；
+//  2. 到期未知（ExpiresAt<=0）且距上次刷新 >= keepaliveUnknownExpiryGap；
+//  3. 距上次刷新 >= keepaliveMaxRefreshAge（保证 RT 至少 14 天轮换一次）。
+//
+// 判据 2/3 依赖 auth 文件 mtime：FilePath 为空或 stat 失败时无法判断「上次刷新」，
+// 此时 2/3 都不成立，只保留判据 1（AT 仍会在到期前被刷）。宁可少刷，也不退回
+// 「每轮全刷」——否则这类号会重新成为 429 的固定来源。
+func keepaliveRefreshDue(a *auth.Auth, now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	expiresAt := a.ExpiresAtValue()
+	last, hasLast := authLastWrite(a)
+	if expiresAt <= 0 {
+		return !hasLast || now.Sub(last) >= keepaliveUnknownExpiryGap
+	}
+	if a.NeedsRefresh(keepaliveRefreshWindow) {
+		return true
+	}
+	return hasLast && now.Sub(last) >= keepaliveMaxRefreshAge
+}
+
+// RunKeepaliveNow 立即跑一轮按需 token 保活；刷新成功的号清 session 死亡计数。
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
+//
+// **行为变化**：keepalive 不再兼做「死会话探针」。它只刷临近到期 / 到期未知且久未刷 /
+// 久未轮换的号（见 keepaliveRefreshDue），绝大多数账号每轮都不会被请求 —— 靠它发现
+// 12153 已不现实。死会话只能由聊天路径的 401 触发：server/handler.go 在 ErrSessionDead /
+// ErrAuthRejected 分支调 Pool.NoteSessionDead（handler.go:900 一带），仍是连续 3 次才
+// 禁用。keepalive 侧保留 12153 计数，只是让「恰好被刷到的号」不丢原有语义。
 func (s *Scheduler) RunKeepaliveNow() { s.runKeepalive(context.Background()) }
 
 func (s *Scheduler) runKeepalive(ctx context.Context) {
@@ -910,7 +1012,12 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 			skipped++
 			continue
 		}
-		if !first && !sleepCtx(ctx, s.accountGap(ctx, 0)) {
+		// 按需刷新：临近到期 / 到期未知且久未刷 / 久未轮换（见 keepaliveRefreshDue）。
+		if !keepaliveRefreshDue(a, time.Now()) {
+			skipped++
+			continue
+		}
+		if !first && !sleepCtx(ctx, s.accountGap(ctx, 2*time.Second)) {
 			return
 		}
 		if ctx.Err() != nil {
@@ -919,9 +1026,15 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 		first = false
 		checked++
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+			var ue *upstream.Error
+			// 429 是上游限流，不是账号故障：记跳过，别算失败、也别触发 session_dead 计数。
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
+				skipped++
+				log.Printf("keepalive %s: rate limited upstream, skip", logfmt.Label(st.UID, st.Nickname))
+				continue
+			}
 			failed++
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
 					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
