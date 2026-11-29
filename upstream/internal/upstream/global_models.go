@@ -311,6 +311,12 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		return nil, nil, nil, nil, err
 	}
 	c.CommonHeaders(req, a) // 共享请求头（Origin/Referer/UA），与 FetchModels 同款
+	// /v3/config 的 UA 门禁只放行三段式 CLI UA（与 fetchV3Models 同因，issue #502）：
+	// 默认桌面单段 UA 会被 400 code 12403 拒，global 模型目录只剩企业端点补缺结果，
+	// 模型少的账号直接空列表。企业路径（/v2、/console）不需要覆写。
+	if path == v3ConfigPath && c.UserAgent == "" {
+		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

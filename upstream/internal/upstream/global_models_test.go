@@ -246,3 +246,40 @@ func TestFetchGlobalModelsParseNarrowTable(t *testing.T) {
 		t.Errorf("narrow-table parse not as expected (pure dynamic): %v", counts)
 	}
 }
+
+// TestGlobalModelsV3UsesCLIUA issue #502：global 模型探测的 /v3/config 主路也必须
+// 发三段式 CLI UA；默认桌面单段会被 UA 门禁 400，/v1/models 会缺模型甚至为空。
+func TestGlobalModelsV3UsesCLIUA(t *testing.T) {
+	var mu sync.Mutex
+	uas := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		uas[r.URL.Path] = r.Header.Get("User-Agent")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == v3ConfigPath {
+			_, _ = io.WriteString(w, modelsResp("v3-only-model"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"code":404}`)
+	}))
+	defer srv.Close()
+
+	c := globalModelsClient(t, srv)
+	c.ClientVersion = "6.0.0"
+	c.CliVersion = "9.9.9" // 默认 UAStyle=desktop
+	got := c.FetchGlobalModels(&auth.Auth{Domain: "www.workbuddy.ai"})
+	if len(got) != 1 || got[0] != "v3-only-model" {
+		t.Fatalf("FetchGlobalModels=%v want [v3-only-model]", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if ua := uas[v3ConfigPath]; ua != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
+		t.Errorf("/v3/config UA=%q want CLI 三段式", ua)
+	}
+	if ua := uas["/v2/enterprises/personal/models"]; ua != "WorkBuddy AI/6.0.0" {
+		t.Errorf("/v2 UA=%q want 默认桌面单段", ua)
+	}
+}

@@ -68,5 +68,6 @@
   "0067-cost-legacy-migration.patch": "ca6721b5309c9cf06ae0b5682ad918c2b8ca7e4d6d97871e798b14734f9abe17",
   "0068-v3-config-cli-ua.patch": "d1a319f2824734158e8b0614a50f41c8f9a30765a905b908c08d5e6e35eff62e",
   "0069-proxy-log-redact.patch": "4a12ebe4d2388c476a4c429714fa3503d01a03422e3b190555d4557113fc3e46",
-  "0070-move-system-parts.patch": "11ceb6b4a66a8fdb6a4f348bf4ca5771b1e8b0b309e66657c1c9b72555c0c20b"
+  "0070-move-system-parts.patch": "11ceb6b4a66a8fdb6a4f348bf4ca5771b1e8b0b309e66657c1c9b72555c0c20b",
+  "0071-global-v3-cli-ua.patch": "8effb07d7d1d41c467e4469a2eee807d5276d6833090e21a064b3e29dccfe6d6"
 }
