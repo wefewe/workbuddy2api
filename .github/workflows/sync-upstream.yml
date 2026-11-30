@@ -13,10 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
       actions: write   # 同步后显式 dispatch build.yml（workflow_dispatch 不受 GITHUB_TOKEN 触发限制）
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Prepare upstream candidate branch
+        run: git checkout -B upstream-sync
 
       - name: Fetch latest upstream from workbuddy-manager release
         env:
@@ -47,9 +51,10 @@ jobs:
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -A
             git commit -m "chore: sync upstream from workbuddy-manager release"
-            git push
+            git push origin upstream-sync
             echo "✅ upstream updated and pushed"
-            gh workflow run build.yml --repo "$GITHUB_REPOSITORY"
+            gh pr view upstream-sync --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh pr create --base main --head upstream-sync --title "chore: review upstream source update" --body "Automated source snapshot. Merge only after regression checks pass."
+            gh workflow run checks.yml --ref upstream-sync --repo "$GITHUB_REPOSITORY"
           else
             echo "✅ upstream already up to date"
           fi
