@@ -13,8 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: write
-      actions: write   # 同步后显式 dispatch build.yml（workflow_dispatch 不受 GITHUB_TOKEN 触发限制）
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -58,7 +56,7 @@ jobs:
             git commit -m "chore: sync upstream from workbuddy-manager release"
             git push origin "$SYNC_BRANCH"
             echo "✅ upstream updated and pushed"
-            gh pr create --base main --head "$SYNC_BRANCH" --title "chore: review upstream source update" --body "Automated source snapshot. Merge only after regression checks pass."
+            echo "Review candidate $SYNC_BRANCH after required checks; merge to main to build and publish."
           else
             echo "✅ upstream already up to date"
           fi
