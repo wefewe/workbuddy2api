@@ -20,7 +20,11 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Prepare upstream candidate branch
-        run: git switch -c "upstream-sync-${GITHUB_RUN_ID}"
+        id: branch
+        run: |
+          branch="upstream-sync-${GITHUB_RUN_ID}"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+          git switch -c "$branch"
 
       - name: Fetch latest upstream from workbuddy-manager release
         env:
@@ -44,6 +48,7 @@ jobs:
       - name: Commit if changed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           set -euo pipefail
           if [ -n "$(git status --porcelain)" ]; then
@@ -51,9 +56,9 @@ jobs:
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -A
             git commit -m "chore: sync upstream from workbuddy-manager release"
-            git push origin "$GITHUB_REF_NAME"
+            git push origin "$SYNC_BRANCH"
             echo "✅ upstream updated and pushed"
-            gh pr create --base main --head "$GITHUB_REF_NAME" --title "chore: review upstream source update" --body "Automated source snapshot. Merge only after regression checks pass."
+            gh pr create --base main --head "$SYNC_BRANCH" --title "chore: review upstream source update" --body "Automated source snapshot. Merge only after regression checks pass."
           else
             echo "✅ upstream already up to date"
           fi
