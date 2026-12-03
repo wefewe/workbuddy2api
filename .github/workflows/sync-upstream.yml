@@ -51,7 +51,7 @@ jobs:
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -A
             git commit -m "chore: sync upstream from workbuddy-manager release"
-            git push origin upstream-sync
+            git push origin "$GITHUB_REF_NAME"
             echo "✅ upstream updated and pushed"
             gh pr create --base main --head "$GITHUB_REF_NAME" --title "chore: review upstream source update" --body "Automated source snapshot. Merge only after regression checks pass."
           else
