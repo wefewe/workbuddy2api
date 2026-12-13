@@ -1036,6 +1036,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 11101 unsupported content type（input_audio / video 等）：请求内容决定，
+			// 同 body 换任何账号都是同一个解析错误。首遇 400 透传原文，不轮转、不罚号
+			// （issue #530：此前按 ErrBadParams 轮完整池，最后把 400 包装成 503）。
+			if kind == upstream.ErrUnsupportedContent {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request contains a content type this model does not accept"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "unsupported_content", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 11151「对话里有空消息」：请求内容的问题（同一 body 换任何号都一样）。
 			// 以前它落通用 4xx → 只换号不罚号，轮一圈后拿 503 收场（issue #203：客户端
 			// 看到「服务暂时不可用」，而真实原因只是某条消息内容为空）。这里直接 400 +
@@ -1301,6 +1316,8 @@ func rotateBackoff(i int, ctx context.Context) bool {
 //   - ErrImageInvalid → 图片格式/数据无效：请求的问题不是账号的问题（同一 body
 //     换任何号都会得到相同的解析错误）。零动作（不冷却/不熔断/不 NoteError、
 //     不喂连败），chatCompletions 已直接透传原文返回不轮转。
+//   - ErrUnsupportedContent → 11101 不支持的内容类型（input_audio / video 等）：
+//     同属请求内容决定的错误，零动作、fail-fast 透传，不轮转。
 //   - ErrServer → NoteError：喂单一连续失败计数器 fails + 累计错误 errTotal，
 //     达到 breakerThreshold 触发熔断（指数退避）。
 //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让（复用 modelCooldowns
@@ -1468,6 +1485,9 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrImageInvalid:
 		// 图片格式/数据无效：请求的问题不是账号的问题（同一 body 换任何号都会
 		// 得到相同解析错误）。零动作，chatCompletions 已 fail-fast 透传。
+	case upstream.ErrUnsupportedContent:
+		// 11101 unsupported content type（input_audio / video 等）：同样是请求内容
+		// 决定的错误（issue #530）。零动作，chatCompletions 已 fail-fast 透传。
 	case upstream.ErrBadParams:
 		// 请求体解析失败（400 + Unmarshal chat params failed / 11101）：发给上游的 body
 		// 有问题（网关截断已由 413 消灭，剩余为客户端畸形 JSON）。换了账号照样 400，
