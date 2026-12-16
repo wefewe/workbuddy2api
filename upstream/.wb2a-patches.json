@@ -69,5 +69,12 @@
   "0068-v3-config-cli-ua.patch": "d1a319f2824734158e8b0614a50f41c8f9a30765a905b908c08d5e6e35eff62e",
   "0069-proxy-log-redact.patch": "4a12ebe4d2388c476a4c429714fa3503d01a03422e3b190555d4557113fc3e46",
   "0070-move-system-parts.patch": "11ceb6b4a66a8fdb6a4f348bf4ca5771b1e8b0b309e66657c1c9b72555c0c20b",
-  "0071-global-v3-cli-ua.patch": "8effb07d7d1d41c467e4469a2eee807d5276d6833090e21a064b3e29dccfe6d6"
+  "0071-global-v3-cli-ua.patch": "8effb07d7d1d41c467e4469a2eee807d5276d6833090e21a064b3e29dccfe6d6",
+  "0072-billing-stable-device-headers.patch": "f4862616fa3c1f66207abfd116f20d5c8d312a4ac3a6d7bc1c6f6dec74a1961c",
+  "0073-refresh-single-flight-12153.patch": "82fa9187a3d01cc5a5780db013db771187acfa1ca7eafbac53e29bf91df1ebf9",
+  "0074-sanitize-injected-identity.patch": "26dae2ff168c4a28e29d7bda3e1b1a8c0b462c3396400d1f39adcc24172f106a",
+  "0075-unsupported-content-failfast.patch": "c954d20a0488e47a05336ae481462c4af821e1440f565787da5f60bee4cadaf2",
+  "0076-socks5-local-dns.patch": "5eb7148b1c74272b6271c23f4f7e63f4643a59e9105b645c348897c0218b9c20",
+  "0077-device-headers-toggle.patch": "427fa9602053ed97a7dc95322ea44f0094af2f8076e6cf3f5c9068d5e7fa9438",
+  "0078-credits-capacity-unit.patch": "7671c6eaf622d9356b9ebb07c2eaeae8ad953b2e4e9475f0fd411d2cde043da7"
 }

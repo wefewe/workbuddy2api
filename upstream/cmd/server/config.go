@@ -125,6 +125,9 @@ type Config struct {
 		// HTTP2 出站启用 HTTP/2（issue #392）。默认 false：现行 HTTP/1.1 路径经过
 		// 长流/代理/WAF 验证；开启前请确认 SSE 长流与线路代理在目标网络可用。
 		HTTP2 bool `json:"http2"`
+		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
+		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
+		DeviceHeaders string `json:"device_headers"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -247,6 +250,7 @@ func Default() *Config {
 	c.Upstream.UAStyle = "desktop"
 	// 大请求体压缩默认开：省的是本机出口带宽（issue #297 实测 1Mbps 出口下 3MB 差 20s+）。
 	c.Upstream.GzipBody = true
+	c.Upstream.DeviceHeaders = "hub"
 	c.Features.SanitizeBlacklistFingerprints = true
 	reasoningFallback := true
 	c.ReasoningAsContent = &reasoningFallback
@@ -375,6 +379,9 @@ func applyEnv(c *Config) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Upstream.HTTP2 = b
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+		c.Upstream.DeviceHeaders = v
 	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

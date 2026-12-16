@@ -189,6 +189,8 @@ func main() {
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
 	// 大请求体 gzip（issue #297）：>64KB 才压，短请求零开销。
 	up.GzipBody = cfg.Upstream.GzipBody
+	// 账号级稳定设备头开关（issue #516）：默认注入；"off" 用于 A/B 排查风控。
+	up.DisableDeviceHeaders = strings.EqualFold(strings.TrimSpace(cfg.Upstream.DeviceHeaders), "off")
 	// global realm 双域路由（config global 段）：base 空回落内置默认 https://www.workbuddy.ai；
 	// GlobalEnabled 与 auth 包开关一致（双保险第二道闸在 upstream.globalOn）。
 	up.ChatBaseGlobal = cfg.Global.ChatBase
