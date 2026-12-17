@@ -58,6 +58,9 @@ func TestClassify(t *testing.T) {
 		{400, `{"code":11101,"msg":"Unmarshal chat params failed with error: unexpected EOF"}`, ErrBadParams},
 		{400, `Unmarshal chat params failed`, ErrBadParams},
 		{400, `{"code":11101,"msg":"x"}`, ErrBadParams},
+		// 11101 的「不支持内容类型」形态（issue #530）：请求内容决定，fail-fast 不轮转。
+		{400, `{"code":11101,"msg":"Parse message failed: unsupported content type at index 4: input_audio","requestId":"r"}`, ErrUnsupportedContent},
+		{400, `unsupported content type: video_data`, ErrUnsupportedContent},
 		// 图片格式/数据错误是确定性请求错误，分类后不轮转、不罚号。
 		{400, `{"code":11101,"msg":"Parse message failed: invalid image_url content at index 2: json: cannot unmarshal string into Go value of type v2.ImageContent"}`, ErrImageInvalid},
 		{400, `{"code":11135,"msg":"invalid_image_data"}`, ErrImageInvalid},
