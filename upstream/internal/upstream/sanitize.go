@@ -244,12 +244,50 @@ func hasFingerprint(text string) bool {
 	return sanitizeBareHdrRe.MatchString(text)
 }
 
+// 上游服务端注入的身份指令（issue #187 / #522）：混元等模型会在内部 system
+// prompt 里收到一句身份指令，模型复述到 assistant 回复或 reasoning 里后，这段
+// 文本会随历史回流出站，下一轮模型又把它当成「用户要求我扮演别的身份」，
+// 于是反复声明「有提示词注入，不会采纳」。这里把复述句改成中性表述，并去掉
+// `<model_identity>` 标签本身，切断滚雪球；**只处理 assistant 正文与思维链**，
+// system/user 里同形的句子是用户自己写的人设，改写它等于篡改用户提示词。
+//
+// 句尾是「后面不接字母数字的句号」：身份名本身可以带点（GPT-4.1、Claude 3.5），
+// 遇到第一个点就收尾会留下 "1 by OpenAI." 半句。句号后那个字符用捕获组原样接回
+// （RE2 不支持零宽断言），复述形态里常见的引号、换行都不能被吞掉。
+var sanitizeInjectedIdentityRe = regexp.MustCompile(
+	`(?i)when asked about your[^.\n]{0,60}?identity[^.\n]{0,60}?,\s*identify yourself as\s+[^\n]{1,80}?\.(\W|$)`)
+
+// 替换成中性表述：不声明任何身份，也不改变上下文里真实可用的信息。
+const sanitizeInjectedIdentityReplacement = "When asked about your capabilities, answer using only the information available in this conversation.${1}"
+
+// sanitizeModelIdentityTagRe 去掉 <model_identity> 包裹标签本身（保留内部文本；
+// 内部若正是注入句，会先被上面的正则改写）。
+var sanitizeModelIdentityTagRe = regexp.MustCompile(`(?i)</?model_identity>`)
+
+// scrubInjectedIdentity 清洗注入身份指令的回流载体；不命中时原样返回。
+// 刻意不 TrimSpace：这是消息正文，两端的空白可能属于用户/客户端的格式。
+func scrubInjectedIdentity(text string) string {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "identify yourself as") {
+		text = sanitizeInjectedIdentityRe.ReplaceAllString(text, sanitizeInjectedIdentityReplacement)
+	}
+	if strings.Contains(lower, "model_identity") {
+		text = sanitizeModelIdentityTagRe.ReplaceAllString(text, "")
+	}
+	return text
+}
+
 // sanitizeContent 兼容字符串与多模态数组；只动 text part，image 等 part 不动。
 // 返回净化后的值及是否发生变化。
 func sanitizeContent(v any) (any, bool) {
+	return mapContentText(v, sanitizeText)
+}
+
+// mapContentText 对字符串 content 或多模态数组里每个 text part 应用 f。
+func mapContentText(v any, f func(string) string) (any, bool) {
 	switch c := v.(type) {
 	case string:
-		s := sanitizeText(c)
+		s := f(c)
 		return s, s != c
 	case []any:
 		changed := false
@@ -262,7 +300,7 @@ func sanitizeContent(v any) (any, bool) {
 			if !ok {
 				continue
 			}
-			if s := sanitizeText(text); s != text {
+			if s := f(text); s != text {
 				m["text"] = s
 				changed = true
 			}
@@ -341,7 +379,12 @@ func sanitizeTools(v any) bool {
 	return changed
 }
 
-// sanitizeMessages 净化 messages 中的 content、reasoning_content 与 tool_calls；任一命中返回 true。
+// sanitizeMessages 净化 messages 中的 content、reasoning_content、reasoning 与
+// tool_calls；任一命中返回 true。
+//
+// 身份注入清洗只作用于 assistant 正文与所有消息的思维链字段：这两处是模型复述
+// 注入原文、并随历史继续滚雪球的载体。system/user 正文里的同形句是用户人设，
+// 不能改写（issue #522 引用的上游修复同口径）。
 func sanitizeMessages(messages []any) bool {
 	changed := false
 	for _, msg := range messages {
@@ -349,20 +392,28 @@ func sanitizeMessages(messages []any) bool {
 		if !ok {
 			continue
 		}
+		role, _ := m["role"].(string)
+		carrier := func(s string) string { return scrubInjectedIdentity(sanitizeText(s)) }
+		contentClean := sanitizeText
+		if strings.EqualFold(strings.TrimSpace(role), "assistant") {
+			contentClean = carrier
+		}
 		// content 与 tool_calls 各自独立判断：content 可以为 null（工具调用轮），
 		// 早期版本在此 continue，导致这类消息的 tool_calls 完全不被净化。
 		if c, ok := m["content"]; ok {
-			if nc, ch := sanitizeContent(c); ch {
+			if nc, ch := mapContentText(c, contentClean); ch {
 				m["content"] = nc
 				changed = true
 			}
 		}
 		// reasoning_content（思维链回填字段，见 thinking.go/sse.go）实测同样
-		// 携带指纹，与 content 同等净化。string 形态直接走 sanitizeText。
-		if rc, ok := m["reasoning_content"].(string); ok {
-			if s := sanitizeText(rc); s != rc {
-				m["reasoning_content"] = s
-				changed = true
+		// 携带指纹，与 content 同等净化；reasoning 是另一形态的思维链字段。
+		for _, key := range []string{"reasoning_content", "reasoning"} {
+			if rc, ok := m[key].(string); ok {
+				if s := carrier(rc); s != rc {
+					m[key] = s
+					changed = true
+				}
 			}
 		}
 		if tc, ok := m["tool_calls"]; ok {
