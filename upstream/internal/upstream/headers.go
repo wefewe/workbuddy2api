@@ -184,7 +184,7 @@ func deriveAccountStableID(uid, purpose string) string {
 // 防多号被上游按设备指纹缺失/漂移关联风控。uid 为空时不注入（匿名请求无设备
 // 标识，上游不要求）。
 func (c *Client) injectAccountStableHeaders(req *http.Request, a *auth.Auth) {
-	if a == nil || a.UID == "" {
+	if a == nil || a.UID == "" || (c != nil && c.DisableDeviceHeaders) {
 		return
 	}
 	req.Header.Set("X-Machine-ID", deriveAccountStableID(a.UID, "machine"))
@@ -440,6 +440,11 @@ func ExtractClientIP(r *http.Request) string {
 func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	// AccessToken 加锁快照（同 ChatHeaders：keepalive 可在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	// 账号级稳定设备头（X-Machine-ID / X-Session-ID）。billing 域不走
+	// CommonHeaders，必须在这里显式注入，否则同一个 token 在 chat 与
+	// billing 两条路上呈现为「设备 A」与「无设备身份」，容易触发上游的
+	// 设备一致性判断。
+	c.injectAccountStableHeaders(req, a)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	c.injectCodeBuddyRequest(req)
