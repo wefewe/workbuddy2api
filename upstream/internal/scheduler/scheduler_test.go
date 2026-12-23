@@ -593,7 +593,8 @@ func TestCheckinNoRetryOnHardFailure(t *testing.T) {
 	}
 }
 
-// TestCheckinRetryableClassification 只有 HTTP 5xx 与业务码 10001 才值得重试。
+// TestCheckinRetryableClassification 只有 HTTP 5xx 才值得重试；10001 是歧义软拒绝，
+// 不再自动追打（风控复盘 2026-12-17）。
 func TestCheckinRetryableClassification(t *testing.T) {
 	cases := []struct {
 		name string
@@ -602,7 +603,7 @@ func TestCheckinRetryableClassification(t *testing.T) {
 	}{
 		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
 		{"http502-empty", &upstream.Error{Kind: upstream.ErrServer, Status: 502, Msg: ``}, true},
-		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
+		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, false},
 		{"code10000", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10000,"msg":"参数错误"}`}, false},
 		{"code12153", &upstream.Error{Kind: upstream.ErrSessionDead, Status: 401, Msg: `{"code":12153,"msg":"Offline user session not found"}`}, false},
 		{"plain", errors.New("dial tcp: timeout"), false},

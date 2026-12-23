@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -25,21 +27,22 @@ import (
 type ErrKind int
 
 const (
-	ErrNone             ErrKind = iota // 成功
-	ErrHardCredit                      // 余额不足（402 或 body 关键词）→ 长冷却
-	ErrSoftRate                        // 429 软限流 → 短冷却
-	ErrSessionDead                     // 401 + 12153 offline session 失效 → 禁用
-	ErrNotFound                        // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
-	ErrServer                          // 5xx 上游故障
-	ErrContentBlocked                  // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
-	ErrBadParams                       // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
-	ErrAccountFault                    // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
-	ErrModelBlocked                    // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
-	ErrWafBlock                        // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
-	ErrPromptTooLong                   // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
-	ErrImageInvalid                    // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
-	ErrClient                          // 其他 4xx / 业务错误
-	ErrToolCallMismatch                // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
+	ErrNone               ErrKind = iota // 成功
+	ErrHardCredit                        // 余额不足（402 或 body 关键词）→ 长冷却
+	ErrSoftRate                          // 429 软限流 → 短冷却
+	ErrSessionDead                       // 401 + 12153 offline session 失效 → 禁用
+	ErrNotFound                          // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
+	ErrServer                            // 5xx 上游故障
+	ErrContentBlocked                    // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
+	ErrBadParams                         // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
+	ErrAccountFault                      // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
+	ErrModelBlocked                      // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+	ErrWafBlock                          // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
+	ErrPromptTooLong                     // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
+	ErrImageInvalid                      // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrUnsupportedContent                // 11101 unsupported content type（input_audio / video 等）→ 请求级错误：不罚号、不轮转，末端透传原文
+	ErrClient                            // 其他 4xx / 业务错误
+	ErrToolCallMismatch                  // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
 	// ErrEmptyMessage 11151「a message has empty content」→ 请求级错误：同 body 换
 	// 任何账号都是同一结果，换号只会白扔健康号配额、最后把 400 包装成 503（issue #203）。
 	ErrEmptyMessage
@@ -90,6 +93,8 @@ func (k ErrKind) String() string {
 		return "prompt_too_long"
 	case ErrImageInvalid:
 		return "image_invalid"
+	case ErrUnsupportedContent:
+		return "unsupported_content"
 	case ErrEmptyMessage:
 		return "empty_message"
 	case ErrToolCallMismatch:
@@ -247,6 +252,22 @@ var invalidImageRule = errorRule{kind: ErrImageInvalid, mode: matchFold, pattern
 	"invalid image_url content",
 	"invalid_image_data",
 	"replace the image",
+}}
+
+// unsupportedContentRule 11101 的**内容类型**形态（issue #530）：
+// `Parse message failed: unsupported content type at index N: input_audio`。
+//
+// 它与 invalidImageRule 同属「请求内容决定」的 400：同一 body 换任何账号都会得到
+// 同一个解析错误。此前它落 ErrBadParams（不罚号但**仍轮转**），一条 AstrBot 语音消息
+// 会把整池轮一遍，最后对外 503 no_healthy_account，错误码与真实原因不符，还白耗
+// N 个账号的上游配额。这里单独分类，handler 首遇即 400 透传原文、不换号。
+//
+// 不带 code 限制：11101 是上游的通用解析错误码，但这段文案本身已经足够具体；
+// 只认原文里的 "unsupported content type"，其余 11101（畸形 JSON / Unmarshal
+// chat params failed）继续走 ErrBadParams 的旧语义。
+var unsupportedContentRule = errorRule{kind: ErrUnsupportedContent, mode: matchFold, patterns: []string{
+	"unsupported content type",
+	"unsupported_content_type",
 }}
 
 // alreadyCheckinRule "今天已签到"关键词（上游对重复签到返回 code!=0，
@@ -712,6 +733,12 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusBadRequest && (invalidImageRule.hit(body, lower) || codeMarker(lower, "11135")) {
 		return ErrImageInvalid
 	}
+	// 11101 的「不支持的内容类型」形态（issue #530）：input_audio / video 等 part
+	// 由请求内容决定，同 body 换账号结果不变。首遇 fail-fast，不再按 ErrBadParams
+	// 轮完整池后把 400 包装成 503。
+	if status == http.StatusBadRequest && unsupportedContentRule.hit(body, lower) {
+		return ErrUnsupportedContent
+	}
 	// 11148 is deterministic for this request body, so switching accounts cannot fix it.
 	if status == http.StatusBadRequest && isToolCallMismatch(lower) {
 		return ErrToolCallMismatch
@@ -788,6 +815,20 @@ type Client struct {
 	// （issue #297）。false 完全还原为不压缩（排障开关）。
 	// 只压 chat：refresh/checkin/billing 的请求体都在几 KB 量级，压了纯耗 CPU。
 	GzipBody bool
+
+	// DisableDeviceHeaders 关闭账号级稳定设备头 X-Machine-ID / X-Session-ID
+	// （issue #516 的 A/B 开关）。默认 false（照旧注入）；对账排查时设为 true，
+	// 观察设备头是否是上游风控/批量作废的触发特征。
+	DisableDeviceHeaders bool
+
+	// refreshMu/refreshInFlight 同账号刷新单飞（issue:RT 一次性轮换）：
+	// WorkBuddy 的 refreshToken 是**一次性**的，同账号并发 refresh 会把同一个 RT
+	// 重复送上游，第二条必然撞 12153（invalid_grant: refresh token revoked）→ 整条
+	// RT 链作废、账号恒 401 只能人工重登。这里按 UID 串行化：同 UID 同时只允许一个
+	// 刷新在途，其余等待并复用其结果（single-flight）。无 UID 的临时 auth 退化为按
+	// 对象指针去重，仍保证同一对象串行。
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*refreshFlight
 
 	// channelBlocked 记录被渠道校验拦过的账号 → 到期时间（issue #296）。
 	// 命中后该账号后续请求**优先走 /console**（官方客户端路径），不必每次都先
@@ -1057,10 +1098,10 @@ func (c *Client) billingBase(a *auth.Auth) string {
 // billing 域端点路径（billingBase + path）。balance/checkin 与 report（report.go）同域，
 // 统一走 billingJSON 发请求。
 const (
-	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（R9：国际版无 /v2 前缀）
-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
+	billingMeterPath   = "/billing/meter/get-user-resource"    // global 余额首选（R9：国际版无 /v2 前缀）
+	dailyCheckinPath   = "/billing/meter/daily-checkin"        // 旧候选，仅 global 兜底
 	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
+	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"     // CN 与 global 签到首选
 )
 
 // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
@@ -1074,10 +1115,14 @@ func (c *Client) billingMeterPaths(a *auth.Auth) []string {
 	return []string{billingMeterPathV2}
 }
 
-// checkinMeterPaths 同上，针对 daily-checkin。
+// checkinMeterPaths 针对 daily-checkin。
+//
+// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：签到实际调用
+// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin（带 /v2），
+// 成功后业务码 code=0。因此 global 也以 /v2 为首选，旧无前缀路径只留作 404 兜底。
 func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 	if c.globalOn(a) {
-		return []string{dailyCheckinPath, dailyCheckinPathV2}
+		return []string{dailyCheckinPathV2, dailyCheckinPath}
 	}
 	return []string{dailyCheckinPathV2}
 }
@@ -1131,8 +1176,21 @@ const refreshIOTimeout = 30 * time.Second
 // 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
 const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 
+// refreshFlight 一个在途刷新的共享票据：等待方在 done 关闭后读 err 即得首发结果。
+type refreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 调用方负责 SaveAtomic。
+//
+// 单飞（single-flight）+ 跨进程兜底（issue:RT 一次性轮换）：
+//   - 同 UID 并发刷新时只放第一个真正打上游，其余等在 done 上复用其结果。
+//     WorkBuddy 的 refreshToken 是一次性轮换的，重复送同一个 RT 会让上游判重放，
+//     直接作废整条 RT 链（12153 invalid_grant）——这是「随机掉登录」的根因。
+//   - 12153 兜底：若磁盘 auth 文件已被其他进程（server 与 cmd/signin 双进程部署）
+//     刷新过，则采纳磁盘上更新的 token 并重试一次——进程内单飞挡不住跨进程竞态。
 //
 // 并发安全模型（两段式，缩小持锁窗口）：
 //   - 锁内仅做「读 refreshToken 快照」与「校验未变后写回新 token」两小段内存操作；
@@ -1140,10 +1198,105 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //     独占 a.mu，阻塞同账号的 SaveAtomic / 其他刷新（issue:持锁 120s I/O）。
 //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
 //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
-func (c *Client) RefreshToken(a *auth.Auth) (err error) {
+func (c *Client) RefreshToken(a *auth.Auth) error {
+	key := a.UID
+	if key == "" {
+		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+		key = fmt.Sprintf("%p", a)
+	}
+	c.refreshMu.Lock()
+	if c.refreshInFlight == nil {
+		c.refreshInFlight = make(map[string]*refreshFlight)
+	}
+	if f, ok := c.refreshInFlight[key]; ok {
+		c.refreshMu.Unlock()
+		<-f.done
+		return f.err
+	}
+	f := &refreshFlight{done: make(chan struct{})}
+	c.refreshInFlight[key] = f
+	c.refreshMu.Unlock()
+
+	err := c.refreshTokenOnce(a)
+
+	c.refreshMu.Lock()
+	delete(c.refreshInFlight, key)
+	c.refreshMu.Unlock()
+	f.err = err
+	close(f.done)
+	return err
+}
+
+// refreshTokenOnce 单飞收敛后的实际刷新体（原 RefreshToken 两段式实现）。
+// 12153（session dead）时回读磁盘采纳新 token 重试一次，覆盖双进程竞态。
+func (c *Client) refreshTokenOnce(a *auth.Auth) (err error) {
+	if err := c.refreshTokenCore(a); err != nil {
+		if !isRefreshSessionDead(err) || !adoptNewerTokensFromDisk(a) {
+			return err
+		}
+		// 磁盘上 token 已被另一进程换新：用它重试一次。
+		return c.refreshTokenCore(a)
+	}
+	return nil
+}
+
+// isRefreshSessionDead 判定 refresh 失败是否为「会话已死」（12153）——这类才可能
+// 是另一进程已轮换 RT 导致我们手上的 RT 失效，值得回读磁盘重试。
+func isRefreshSessionDead(err error) bool {
+	var ue *Error
+	return errors.As(err, &ue) && ue.Kind == ErrSessionDead
+}
+
+// adoptNewerTokensFromDisk 从 a.FilePath 回读 auth 文件；若磁盘上的 refreshToken
+// 与内存快照不同（= 别的进程已刷新写回），采纳磁盘值到 a 并返回 true。
+// 读失败/解析失败/无 FilePath 一律返回 false（保持内存态，不误伤）。
+func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+	if a == nil || a.FilePath == "" {
+		return false
+	}
+	raw, err := os.ReadFile(a.FilePath)
+	if err != nil {
+		return false
+	}
+	disk, err := auth.Parse(raw)
+	if err != nil || disk.RefreshToken == "" {
+		return false
+	}
+	a.Lock()
+	changed := disk.RefreshToken != a.RefreshToken
+	if changed {
+		a.AccessToken = disk.AccessToken
+		a.RefreshToken = disk.RefreshToken
+		a.ExpiresAt = disk.ExpiresAt
+		if disk.Domain != "" {
+			a.Domain = disk.Domain
+		}
+	}
+	a.Unlock()
+	return changed
+}
+
+// refreshTokenCore 一次实际刷新：读 RT 快照 → 打上游 → 校验未变后写回。
+func (c *Client) refreshTokenCore(a *auth.Auth) (err error) {
 	if c.RefreshPaused != nil && c.RefreshPaused(a.UID) {
 		return &Error{Kind: ErrSoftRate, Status: http.StatusTooManyRequests, Msg: "token refresh safety pause active"}
 	}
+	// 失败留痕（issue #515/#516）：批量掉登录时，只有「哪枚 RT 在什么时刻
+	// 刷新失败」能把「并发重放」与「平台侧作废」分开。只记 RT 的 sha256 前
+	// 12 位，不可逆、不会把凭证写进日志；成功轮换已有上层日志，不在这里刷屏。
+	defer func() {
+		if err != nil {
+			a.Lock()
+			rt := a.RefreshToken
+			a.Unlock()
+			fp := "-"
+			if rt != "" {
+				sum := sha256.Sum256([]byte(rt))
+				fp = fmt.Sprintf("%x", sum)[:12]
+			}
+			log.Printf("WARN: [upstream] refresh failed uid=%s rt_fp12=%s: %v", a.UID, fp, err)
+		}
+	}()
 	defer func() {
 		if err == nil && c.OnRefreshSuccess != nil {
 			c.OnRefreshSuccess(a.UID)
@@ -1951,11 +2104,17 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 }
 
 // billingMeterJSON 按 realm 候选路径发 billing/meter 域请求，ErrNotFound 时换下一候选路径
-// （global：/billing/meter/* → /v2/billing/meter/*；cn：单路径 /v2/billing/meter/* 现状）。
+// （余额：global /billing/meter/* → /v2/billing/meter/*；签到：global /v2 → 旧无前缀兜底；
+// cn：单路径 /v2/billing/meter/* 现状）。
 func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, body any) (json.RawMessage, error) {
+	return c.billingMeterJSONWithHeaders(a, paths, method, body, c.BillingHeaders)
+}
+
+func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, method string, body any,
+	setHeaders func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
 	var lastErr error
 	for i, p := range paths {
-		data, err := c.billingJSON(a, method, p, body)
+		data, err := c.billingJSONWithHeaders(a, method, p, body, setHeaders)
 		if err != nil {
 			lastErr = err
 			var ue *Error
@@ -2008,6 +2167,11 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 		return 0, CreditBuckets{}, err
 	}
 	for _, acct := range resp.Response.Data.Accounts {
+		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
+		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
 		r, _, _ := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2050,6 +2214,8 @@ type userResourceResp struct {
 				CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 				CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+				CapacityUnit        string `json:"CapacityUnit"`
+				OriginUnit          string `json:"OriginUnit"`
 			} `json:"Accounts"`
 		} `json:"Data"`
 	} `json:"Response"`
@@ -2091,7 +2257,12 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	packs = 0
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
+		packs++
 		r, u, s := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2104,7 +2275,6 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 		used += u
 		size += s
 	}
-	packs = len(resp.Response.Data.Accounts)
 	// TotalDosage 作 size 下限（历史口径：已消耗的不该比总剂量小）。
 	if size > 0 {
 		if derived := size - remain; derived > used {
@@ -2118,6 +2288,19 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 		}
 	}
 	return remain, used, size, packs, nil
+}
+
+// isCreditPackage 判断套餐是否为对话积分（CapacityUnit/OriginUnit = credits）。
+// 字段缺失/为空按 credits 兼容旧响应；point 等其它单位不计入积分（issue #534）。
+func isCreditPackage(capacityUnit, originUnit string) bool {
+	unit := strings.TrimSpace(capacityUnit)
+	if unit == "" {
+		unit = strings.TrimSpace(originUnit)
+	}
+	if unit == "" {
+		return true
+	}
+	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。
@@ -2162,8 +2345,10 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 }
 
 // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
+// 国际版与国内版都支持；国际版走 /v2 路径与官方桌面端签到头（CheckinHeaders）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
-	_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
+	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost,
+		map[string]any{}, c.CheckinHeaders)
 	return err
 }
 
