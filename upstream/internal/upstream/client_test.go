@@ -58,6 +58,9 @@ func TestClassify(t *testing.T) {
 		{400, `{"code":11101,"msg":"Unmarshal chat params failed with error: unexpected EOF"}`, ErrBadParams},
 		{400, `Unmarshal chat params failed`, ErrBadParams},
 		{400, `{"code":11101,"msg":"x"}`, ErrBadParams},
+		// 11101 的「不支持内容类型」形态（issue #530）：请求内容决定，fail-fast 不轮转。
+		{400, `{"code":11101,"msg":"Parse message failed: unsupported content type at index 4: input_audio","requestId":"r"}`, ErrUnsupportedContent},
+		{400, `unsupported content type: video_data`, ErrUnsupportedContent},
 		// 图片格式/数据错误是确定性请求错误，分类后不轮转、不罚号。
 		{400, `{"code":11101,"msg":"Parse message failed: invalid image_url content at index 2: json: cannot unmarshal string into Go value of type v2.ImageContent"}`, ErrImageInvalid},
 		{400, `{"code":11135,"msg":"invalid_image_data"}`, ErrImageInvalid},
@@ -748,6 +751,113 @@ func TestDailyCheckinAlready(t *testing.T) {
 	err := c.DailyCheckin(&auth.Auth{AccessToken: "at"})
 	if err == nil || !strings.Contains(err.Error(), "已签到") {
 		t.Errorf("err=%v", err)
+	}
+}
+
+// TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders 锁定 2026-12-16 官方
+// WorkBuddy AI 5.12.5 国际版桌面端抓包形态：/v2 路径 + 完整桌面 UA + 客户端头 +
+// 每次独立的 X-Request-ID；不得先打旧的无 /v2 路径。
+func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
+	var calls int
+	var gotPath string
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		gotPath = r.URL.Path
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		HTTP:              srv.Client(),
+		BillingBaseCN:     "https://cn.invalid",
+		BillingBaseGlobal: srv.URL,
+		GlobalEnabled:     true,
+		ClientVersion:     "5.12.5",
+		DeviceToken:       "dt",
+	}
+	a := &auth.Auth{
+		UID: "g1", AccessToken: "at", RefreshToken: "rt",
+		Domain: "www.workbuddy.ai", DeviceToken: "dt",
+	}
+	if err := c.DailyCheckin(a); err != nil {
+		t.Fatalf("global DailyCheckin: %v", err)
+	}
+	if calls != 1 || gotPath != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("calls=%d path=%q want 1 /v2/billing/meter/daily-checkin", calls, gotPath)
+	}
+	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	want := map[string]string{
+		"Authorization":     "Bearer at",
+		"X-User-Id":         "g1",
+		"X-Domain":          "www.workbuddy.ai",
+		"X-Device-Token":    "dt",
+		"X-Client-Version":  "5.12.5",
+		"X-Client-Platform": "windows",
+		"X-Client-Product":  "workbuddy-ai",
+		"User-Agent":        wantUA,
+	}
+	for k, v := range want {
+		if got.Get(k) != v {
+			t.Errorf("%s=%q want %q", k, got.Get(k), v)
+		}
+	}
+	rid := got.Get("X-Request-ID")
+	if len(rid) != 32 {
+		t.Fatalf("X-Request-ID=%q want 32 hex chars", rid)
+	}
+	for _, ch := range rid {
+		if !strings.ContainsRune("0123456789abcdef", ch) {
+			t.Errorf("X-Request-ID=%q contains non-hex char %q", rid, ch)
+		}
+	}
+	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
+		t.Errorf("global checkin should follow captured desktop header set, got Origin=%q X-CodeBuddy-Request=%q",
+			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
+	}
+}
+
+// TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity：真实 X-Device-Token
+// 来自桌面 SDK，拿不到时不能既没有它、又没有稳定设备头；同时版本与内核必须
+// 成套固定为官方 5.12.5 抓包画像，不能拿通用默认 5.11.3 去拼 Chrome 138/Electron 37。
+func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
+	}))
+	defer srv.Close()
+	c := &Client{
+		HTTP:              srv.Client(),
+		BillingBaseCN:     "https://cn.invalid",
+		BillingBaseGlobal: srv.URL,
+		GlobalEnabled:     true,
+		ClientVersion:     "5.11.3", // 通用出站默认；签到必须使用完整抓包画像
+	}
+	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai"}
+	if err := c.DailyCheckin(a); err != nil {
+		t.Fatalf("global DailyCheckin: %v", err)
+	}
+	if got.Get("X-Device-Token") != "" {
+		t.Errorf("没有真实 device token 时不应伪造 X-Device-Token: %q", got.Get("X-Device-Token"))
+	}
+	if got.Get("X-Client-Version") != globalCheckinClientVersion {
+		t.Errorf("X-Client-Version=%q want pinned %q", got.Get("X-Client-Version"), globalCheckinClientVersion)
+	}
+	if ua := got.Get("User-Agent"); strings.Contains(ua, "5.11.3") || !strings.Contains(ua, "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") {
+		t.Errorf("User-Agent=%q 应使用成套的 5.12.5 桌面画像", ua)
+	}
+	if got.Get("X-Machine-ID") != deriveAccountStableID("g1", "machine") ||
+		got.Get("X-Session-ID") != deriveAccountStableID("g1", "session") {
+		t.Errorf("缺少稳定派生设备头：Machine=%q Session=%q", got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
+	}
+	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
+		t.Errorf("回退稳定设备头不应带回通用 billing 头: Origin=%q X-CodeBuddy-Request=%q",
+			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
 	}
 }
 
