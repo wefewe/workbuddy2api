@@ -49,10 +49,11 @@ var GlobalModelNames = []string{
 // Mutex 内嵌，与 modelList 无并发读路径竞争（唯一读写点本文件内）。
 type fetchGlobalModelsCache struct {
 	sync.Mutex
-	names    []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
-	infos    []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
-	fetched  time.Time
-	lastFail time.Time
+	names      []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
+	staleNames []string    // 最近一次成功结果，供热路径在过期/瞬时失败时非阻塞兜底
+	infos      []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
+	fetched    time.Time
+	lastFail   time.Time
 }
 
 // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
@@ -108,6 +109,17 @@ func (c *Client) GlobalModelInfosSnapshot() []ModelInfo {
 	return c.globalModels.infos
 }
 
+// GlobalModelNamesSnapshot 只读 global 模型名目录缓存；返回 (names, fresh)。
+// 过期或瞬时刷新失败时若曾拉取成功，仍返回旧快照且 fresh=false，供请求热路径零阻塞使用。
+func (c *Client) GlobalModelNamesSnapshot() ([]string, bool) {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if len(c.globalModels.names) > 0 {
+		return c.globalModels.names, time.Since(c.globalModels.fetched) < globalModelsTTL
+	}
+	return c.globalModels.staleNames, false
+}
+
 // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
 // 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；一切失败 = nil（不回落静态）。
 // infos 仅对象形态成功探测时非 nil。
@@ -146,13 +158,22 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	if len(efforts) > 0 || len(defaults) > 0 {
 		c.storeEfforts("global", efforts, defaults)
 	}
+	// 媒体生成模型从对话名单剔除，并在旁路目录单独保留。
+	c.stashGenerationModels("global", infos)
 
 	// 成功：探测结果去重。names/infos 均落缓存；倍率等选号敏感字段只透出展示，
-	// 不注入 costTier（§3.D2 不变）。
+	// 不注入 costTier（§3.D2 不变）。对象目录里带媒体 tags 的条目不进对话名单。
+	infoByID := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		infoByID[mi.ID] = mi
+	}
 	seen := make(map[string]bool, len(names))
 	merged := make([]string, 0, len(names))
 	for _, id := range names {
 		if id == "" || seen[id] {
+			continue
+		}
+		if mi, ok := infoByID[id]; ok && nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
 			continue
 		}
 		seen[id] = true
@@ -161,6 +182,7 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 
 	c.globalModels.Lock()
 	c.globalModels.names = merged
+	c.globalModels.staleNames = merged
 	c.globalModels.infos = infos
 	c.globalModels.fetched = time.Now()
 	c.globalModels.lastFail = time.Time{}
