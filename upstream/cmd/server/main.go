@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -113,20 +114,26 @@ func main() {
 	if _, ok := store.(redisstore.Noop); !ok {
 		redisMode = "upstash"
 	}
+	var handlerPtr atomic.Pointer[server.Handler]
 	if cfg.SessionSticky.Enabled {
 		sessRouter = session.New(session.Config{
 			TTL:        cfg.SessionTTL,
 			GCInterval: cfg.SessionGCInterval,
 			Store:      store,
 			Available:  p.AvailableUIDs,
-			// 按模型的可用性口径：绑定号在当前模型被 6004 限额时重分配，
-			// 而不是被钉在这个号上反复失败。
-			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏，
-			// 见 wiring.go）；裸名走 cn（现状零回归）。
-			AvailableForModel: realmAwareAvailableForModel(p),
-			// 首绑按三因子权重分配（issue #265）：粘性命中即定，若首绑仍按哈希取模，
-			// 「快过期积分优先消耗」这条池权重在默认配置下就永远轮不到——带会话标识的
-			// 请求首轮绑定后滚动续期，压根走不到 Pool.pick。
+			AvailableForModel: func(model string) []string {
+				if cur := handlerPtr.Load(); cur != nil {
+					realm, bare, crossMode := cur.ResolveEffectiveModel(model)
+					if crossMode == "cn_first" {
+						if cn := p.AvailableUIDsForModelRealm(bare, "cn"); len(cn) > 0 {
+							return cn
+						}
+						return p.AvailableUIDsForModelRealm(bare, "global")
+					}
+					return p.AvailableUIDsForModelRealm(bare, realm)
+				}
+				return realmAwareAvailableForModel(p)(model)
+			},
 			PickForModel: realmAwareWeightedPick(p),
 		})
 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
@@ -189,6 +196,8 @@ func main() {
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
 	// 大请求体 gzip（issue #297）：>64KB 才压，短请求零开销。
 	up.GzipBody = cfg.Upstream.GzipBody
+	// 账号级稳定设备头开关（issue #516）：默认注入；"off" 用于 A/B 排查风控。
+	up.DisableDeviceHeaders = strings.EqualFold(strings.TrimSpace(cfg.Upstream.DeviceHeaders), "off")
 	// global realm 双域路由（config global 段）：base 空回落内置默认 https://www.workbuddy.ai；
 	// GlobalEnabled 与 auth 包开关一致（双保险第二道闸在 upstream.globalOn）。
 	up.ChatBaseGlobal = cfg.Global.ChatBase
@@ -258,6 +267,7 @@ func main() {
 	}
 
 	h := server.NewHandler(server.Config{
+		CrossRealm:               cfg.Pool.CrossRealm,
 		Pool:                     p,
 		Upstream:                 up,
 		APIKey:                   cfg.APIKey,
@@ -274,9 +284,16 @@ func main() {
 		PromptText:               cfg.PromptText,
 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
 		GlobalEnabled: cfg.Global.Enabled,
+		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
+		ModelsHidden:  cfg.Models.Hidden,
+		ModelsAllowed: cfg.Models.Allowed,
 		// 运维管理端点开关（config admin.enabled，默认 false）。
 		AdminEnabled: cfg.Admin.Enabled,
 	})
+	handlerPtr.Store(h)
+	if cfg.Pool.CrossRealm != "off" {
+		go h.WarmCatalogs()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

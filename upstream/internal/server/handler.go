@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -58,11 +59,19 @@ type Config struct {
 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
 	PromptText string
 
+	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
+	CrossRealm string
+
 	// GlobalEnabled global realm 路由开关（config global.enabled，缺省 true）。
 	// handler 侧第三道闸（与 main 注入 auth 开关、upstream.GlobalEnabled 呼应）：
 	// false（显式逃生门）时即便 auth realm=global 也不提供 global: 模型名
 	// （modelList 不列 global 名单）。
 	GlobalEnabled bool
+
+	// ModelsHidden / ModelsAllowed 模型黑名单与白名单（config models.hidden/allowed）。
+	// 裸名作用于两域，cn:/global: 只作用于对应域；Allowed 为空表示不启用。
+	ModelsHidden  []string
+	ModelsAllowed []string
 
 	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
@@ -110,6 +119,18 @@ type Handler struct {
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
 	largeUsed map[string][]time.Time
+
+	cnCatalogRefreshing atomic.Bool
+	glCatalogRefreshing atomic.Bool
+
+	// 视频任务台账与重启后的有界探测器。
+	videoLedger *videoTaskStore
+	videoProbe  taskProber
+
+	// 模型访问控制快照（启动时归一化；聊天、模型列表与媒体入口共用）。
+	modelHidden    map[string]struct{}
+	modelAllowed   map[string]struct{}
+	modelAllowlist bool
 }
 
 // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
@@ -198,8 +219,26 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "passthrough" // 缺省 passthrough：透传客户端原始 system
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), largeUsed: make(map[string][]time.Time)}
+	allowed, allowlist := normalizeAllowedModels(cfg.ModelsAllowed)
+	h := &Handler{
+		cfg:            cfg,
+		mux:            http.NewServeMux(),
+		largeUsed:      make(map[string][]time.Time),
+		videoLedger:    newVideoTaskStore(),
+		videoProbe:     newTaskProber(videoProbeConfig),
+		modelHidden:    normalizeHiddenModels(cfg.ModelsHidden),
+		modelAllowed:   allowed,
+		modelAllowlist: allowlist,
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
+	// 媒体生成端点：与 chat 同鉴权面，但走独立上游通道与计费时机。
+	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, false) }))
+	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, true) }))
+	h.mux.HandleFunc("POST /v1/videos", h.withAuth(h.videos))
+	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.videos))
+	h.mux.HandleFunc("POST /v1/videos/tasks", h.withAuth(h.videoTasks))
+	h.mux.HandleFunc("GET /v1/videos/{task_id}", h.withAuth(h.videoTask))
+	h.mux.HandleFunc("GET /v1/videos/{task_id}/content", h.withAuth(h.videoContent))
 	// agenttool web search 透传（0057）：与 chat 同鉴权面；账号池轮转 +
 	// 15001 搜索配额软冷却（见 tool_search.go）。
 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
@@ -444,6 +483,51 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 	return entry
 }
 
+// generationModelEntries 把被 nonChatModel 剔出对话列表的图片/视频模型单列。
+// 只使用最近一次目录解析的旁路留存，不额外请求上游，也不编造上下文能力。
+func (h *Handler) generationModelEntries() []map[string]any {
+	if h.cfg.Upstream == nil {
+		return nil
+	}
+	realms := []string{"cn"}
+	if h.cfg.GlobalEnabled {
+		realms = append(realms, "global")
+	}
+	var out []map[string]any
+	for _, realm := range realms {
+		for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
+			kind := mi.GenerationKind
+			if kind != "image" && kind != "video" {
+				continue
+			}
+			if !h.allowedModel(realm, mi.ID) || h.hiddenModel(realm, mi.ID) {
+				continue
+			}
+			entry := map[string]any{
+				"id":       realm + ":" + mi.ID,
+				"object":   "model",
+				"created":  1753600000,
+				"owned_by": "workbuddy",
+			}
+			if kind == "video" {
+				entry["video_generation"] = true
+				entry["modalities"] = map[string]any{
+					"input":  []string{"text"},
+					"output": []string{"video"},
+				}
+			} else {
+				entry["image_generation"] = true
+				entry["modalities"] = map[string]any{
+					"input":  []string{"text", "image"},
+					"output": []string{"image"},
+				}
+			}
+			out = append(out, applyModelInfoFields(entry, mi))
+		}
+	}
+	return out
+}
+
 // modelList 动态获取模型列表并包装成 OpenAI 格式（含 context_length）。
 // CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel 对称）。
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
@@ -451,6 +535,9 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
 	for _, mi := range h.fetchDynamicModels() {
+		if !h.allowedModel("cn", mi.ID) || h.hiddenModel("cn", mi.ID) {
+			continue
+		}
 		entry := map[string]any{
 			"id":       "cn:" + mi.ID,
 			"object":   "model",
@@ -496,6 +583,9 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
 		for _, id := range globalIDs {
+			if !h.allowedModel("global", id) || h.hiddenModel("global", id) {
+				continue
+			}
 			entry := map[string]any{
 				"id":       "global:" + id,
 				"object":   "model",
@@ -525,6 +615,7 @@ func (h *Handler) modelList() []map[string]any {
 			out = append(out, entry)
 		}
 	}
+	out = append(out, h.generationModelEntries()...)
 	return out
 }
 
@@ -635,11 +726,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
-	realm, bareModel := resolveModel(peek.Model)
+	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
 	defer st.done()
+
+	if !h.allowedModel(realm, bareModel) {
+		st.status = http.StatusBadRequest
+		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is not in the gateway allowlist, try another model")
+		return
+	}
+	if h.hiddenModel(realm, bareModel) {
+		st.status = http.StatusBadRequest
+		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is hidden by gateway configuration, try another model")
+		return
+	}
 
 	tried := map[string]bool{}
 	var lastErr error
@@ -834,10 +936,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			acct = h.cfg.Pool.PickExcludingForRealm(pickTried, bareModel, realm)
+			acct = h.pickForEffectiveRealm(pickTried, bareModel, realm, crossMode)
 			if acct == nil && (rotateMode || budgetMode) {
 				// 所有号都在大请求窗口内：退化普通轮换，避免直接 503。
-				acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+				acct = h.pickForEffectiveRealm(tried, bareModel, realm, crossMode)
 			}
 		}
 		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
@@ -1036,6 +1138,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 11101 unsupported content type（input_audio / video 等）：请求内容决定，
+			// 同 body 换任何账号都是同一个解析错误。首遇 400 透传原文，不轮转、不罚号
+			// （issue #530：此前按 ErrBadParams 轮完整池，最后把 400 包装成 503）。
+			if kind == upstream.ErrUnsupportedContent {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request contains a content type this model does not accept"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "unsupported_content", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 11151「对话里有空消息」：请求内容的问题（同一 body 换任何号都一样）。
 			// 以前它落通用 4xx → 只换号不罚号，轮一圈后拿 503 收场（issue #203：客户端
 			// 看到「服务暂时不可用」，而真实原因只是某条消息内容为空）。这里直接 400 +
@@ -1058,6 +1175,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				fail(acct.UID)
 				writeOpenAIErrorHint(w, http.StatusBadRequest, "tool_call_mismatch",
 					string(respBody), h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
+			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
+			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
+			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request parameters were rejected by the upstream service"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				return
 			}
@@ -1301,6 +1432,8 @@ func rotateBackoff(i int, ctx context.Context) bool {
 //   - ErrImageInvalid → 图片格式/数据无效：请求的问题不是账号的问题（同一 body
 //     换任何号都会得到相同的解析错误）。零动作（不冷却/不熔断/不 NoteError、
 //     不喂连败），chatCompletions 已直接透传原文返回不轮转。
+//   - ErrUnsupportedContent → 11101 不支持的内容类型（input_audio / video 等）：
+//     同属请求内容决定的错误，零动作、fail-fast 透传，不轮转。
 //   - ErrServer → NoteError：喂单一连续失败计数器 fails + 累计错误 errTotal，
 //     达到 breakerThreshold 触发熔断（指数退避）。
 //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让（复用 modelCooldowns
@@ -1468,6 +1601,9 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrImageInvalid:
 		// 图片格式/数据无效：请求的问题不是账号的问题（同一 body 换任何号都会
 		// 得到相同解析错误）。零动作，chatCompletions 已 fail-fast 透传。
+	case upstream.ErrUnsupportedContent:
+		// 11101 unsupported content type（input_audio / video 等）：同样是请求内容
+		// 决定的错误（issue #530）。零动作，chatCompletions 已 fail-fast 透传。
 	case upstream.ErrBadParams:
 		// 请求体解析失败（400 + Unmarshal chat params failed / 11101）：发给上游的 body
 		// 有问题（网关截断已由 413 消灭，剩余为客户端畸形 JSON）。换了账号照样 400，
@@ -1602,4 +1738,128 @@ func (h *Handler) hintOf(kind upstream.ErrKind, body, bareModel string, hasImage
 		msg = uerr.Msg
 	}
 	return upstream.GatewayHint(kind, msg, h.hintContext(bareModel, hasImage))
+}
+
+func (h *Handler) crossRealmMode() string {
+	switch strings.ToLower(strings.TrimSpace(h.cfg.CrossRealm)) {
+	case "merge":
+		return "merge"
+	case "cn_first":
+		return "cn_first"
+	default:
+		return "off"
+	}
+}
+
+func (h *Handler) dynamicModelsSnapshot() ([]upstream.ModelInfo, bool) {
+	dynamicModelsCache.RLock()
+	defer dynamicModelsCache.RUnlock()
+	if len(dynamicModelsCache.ids) == 0 {
+		return nil, false
+	}
+	return dynamicModelsCache.ids, time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL
+}
+
+// WarmCatalogs 预热国内/国际模型目录缓存（供启动异步预热与测试使用）。
+func (h *Handler) WarmCatalogs() {
+	if h.cfg.Upstream == nil {
+		return
+	}
+	_ = h.fetchDynamicModels()
+	if h.cfg.GlobalEnabled {
+		_, _ = h.fetchGlobalModels()
+	}
+}
+
+func (h *Handler) realmHasModel(realm, bare string) bool {
+	if bare == "" || h.cfg.Upstream == nil {
+		return false
+	}
+	switch realm {
+	case "cn":
+		models, fresh := h.dynamicModelsSnapshot()
+		if !fresh && h.cnCatalogRefreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer h.cnCatalogRefreshing.Store(false)
+				_ = h.fetchDynamicModels()
+			}()
+		}
+		for _, mi := range models {
+			if mi.ID == bare {
+				return true
+			}
+		}
+		return false
+	case "global":
+		if !h.cfg.GlobalEnabled {
+			return false
+		}
+		ids, fresh := h.cfg.Upstream.GlobalModelNamesSnapshot()
+		if !fresh && h.glCatalogRefreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer h.glCatalogRefreshing.Store(false)
+				_, _ = h.fetchGlobalModels()
+			}()
+		}
+		for _, id := range ids {
+			if id == bare {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// ResolveEffectiveModel 解析模型应走的目标域：显式 cn:/global: 保持钉死；裸名在启用跨域合池时按两域目录判定。
+func (h *Handler) ResolveEffectiveModel(model string) (realm, bare, crossMode string) {
+	idx := strings.IndexByte(model, ':')
+	if idx >= 0 {
+		prefix := model[:idx]
+		if prefix == "cn" || prefix == "global" {
+			return prefix, model[idx+1:], ""
+		}
+	}
+	bare = model
+	mode := h.crossRealmMode()
+	if mode == "off" || !h.cfg.GlobalEnabled || bare == "" {
+		return "cn", bare, ""
+	}
+	cnHas := h.allowedModel("cn", bare) && !h.hiddenModel("cn", bare) && h.realmHasModel("cn", bare)
+	glHas := h.allowedModel("global", bare) && !h.hiddenModel("global", bare) && h.realmHasModel("global", bare)
+	switch {
+	case cnHas && glHas:
+		return "", bare, mode
+	case glHas:
+		return "global", bare, ""
+	default:
+		return "cn", bare, ""
+	}
+}
+
+func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm string) bool {
+	for _, uid := range h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm) {
+		if !tried[uid] {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
+	if crossMode == "cn_first" {
+		if h.hasUntriedAvailable(tried, bareModel, "cn") {
+			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "cn"); acct != nil {
+				return acct
+			}
+		}
+		if h.hasUntriedAvailable(tried, bareModel, "global") {
+			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "global"); acct != nil {
+				return acct
+			}
+		}
+		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "")
+	}
+	return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
 }
