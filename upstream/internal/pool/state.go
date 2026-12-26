@@ -193,8 +193,22 @@ func (p *Pool) ModelCost(uid, model string) (per1k float64, ok bool) {
 // 限免结束事件：此前已累计确认为免费（tier 0）且本次 credit>0 时打一条明确日志
 // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || tokens <= 0 {
+	p.noteModelCost(uid, model, credit, tokens, true)
+}
+
+// NoteMediaCost 记录图片/视频的每次实扣。媒体可能没有文本 token（或只有少量
+// output_image_tokens），不能套用聊天请求的 2000-token 观测门槛；credit 仍按
+// 上游回执扣减账号余额，并写入同一份 ModelCosts 台账。
+func (p *Pool) NoteMediaCost(uid, model string, credit float64, tokens int) {
+	p.noteModelCost(uid, model, credit, tokens, false)
+}
+
+func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chatSample bool) {
+	if uid == "" || model == "" || (chatSample && tokens <= 0) {
 		return
+	}
+	if tokens < 0 {
+		tokens = 0
 	}
 	if credit < 0 {
 		credit = 0 // 防御：上游异常负扣费按 0 处理，不污染累计量
@@ -227,8 +241,8 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			e.creditsExpiring -= d
 		}
 	}
-	if tokens < modelCostMinTokens {
-		// 观测门槛（issue #491）：短请求只扣余额，不更新成本账本（不创建条目、
+	if chatSample && tokens < modelCostMinTokens {
+		// 观测门槛（issue #491）：短聊天请求只扣余额，不更新成本账本（不创建条目、
 		// 不刷新 LastSeen），否则 max_tokens=5 探测会污染排序。
 		if credit > 0 {
 			p.dirty.Store(true)
