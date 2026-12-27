@@ -436,7 +436,10 @@ func (s *Scheduler) runCheckinNow(ctx context.Context) {
 // 把一轮 12 个号摊到 30 秒以上，远低于上游限流窗口。
 // 配置了 account-delay-min/max 的定时遍历会在此基础上再叠加随机抖动（accountGap）。
 // 测试可置 0。
-var checkinAccountDelay = 3 * time.Second
+// 2026-12-17 风控复盘：签到不再只图快。旧值 3s 在几十个号时仍会形成持续
+// 扫描；默认提高到 5s，配置了 account_delay_min/max 时 accountGap 还会在
+// 这个基线上叠加随机抖动。测试仍可按既有方式把本变量临时置 0。
+var checkinAccountDelay = 5 * time.Second
 
 // checkinRetryDelays 签到遇到上游瞬时拒绝时的退避序列（issue #256）。
 //
@@ -445,9 +448,11 @@ var checkinAccountDelay = 3 * time.Second
 // 记 fail_checkin。测试可置空。
 var checkinRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
 
-// checkinRetryable 报告签到错误是否属于上游瞬时拒绝（值得退避重试）。
-// 单号手动签到都能成功而批量偶发失败，说明 10001 在这里表达的是"稍后重试"，
-// 而不是账号或参数问题——这类错误直接记 fail 只能等下一轮定时，白白错过当天。
+// checkinRetryable 报告签到错误是否属于明确的服务端故障（HTTP 5xx）。
+// 2026-12-17 风控复盘：业务码 10001 的「签到失败，请稍后重试」是歧义的软拒绝，
+// 也可能是风控在礼貌劝退；以前把 HTTP 400 + 10001 也自动重试 3 次（5/15/60s），
+// 会把一次可疑请求放大成四次。现在只对明确的 5xx 重试，10001 一律如实报失败，
+// 由用户稍后手动重试或等下一轮定时。HTTP 5xx 即使响应体夹带 10001 仍是服务端故障。
 func checkinRetryable(err error) bool {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) {
@@ -456,11 +461,11 @@ func checkinRetryable(err error) bool {
 	if ue.Status >= 500 && ue.Status <= 599 {
 		return true
 	}
-	return upstream.CodeOf(ue.Msg) == "10001"
+	return false
 }
 
-// dailyCheckinWithRetry 执行签到，遇到上游瞬时失败（HTTP 5xx / code 10001）
-// 按 checkinRetryDelays 退避重试；ctx 取消立即返回最后一次错误。
+// dailyCheckinWithRetry 执行签到，仅遇到 HTTP 5xx 按 checkinRetryDelays 退避重试；
+// ctx 取消立即返回最后一次错误。业务码 10001 的软拒绝不追打。
 func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string) error {
 	err := s.cfg.Upstream.DailyCheckin(a)
 	for i, delay := range checkinRetryDelays {
@@ -529,30 +534,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系/任务中心，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是 D5 逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
-			oc.Status, oc.Detail = CheckinSkipped, "global"
-			skipN++
-			// 签到仍然跳过（global 没有签到体系），但**只读**余额必须刷新：
-			// 否则 pool 里的 credits 恒 0，weightOf 的「余额 / 快过期」两个
-			// 因子对 global 完全失效，选号退化成纯轮询（issue #228）。
-			// UserResourceDetailed 只调 billing/meter 只读接口，不碰签到，
-			// 风控语义与 D4 门控一致。
-			if !pace() {
-				return out, ctx.Err()
-			}
-			if remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow); err != nil {
-				log.Printf("user-resource(global) %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			} else {
-				s.cfg.Pool.ReenableIfCredits(st.UID, remain)
-				s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
-				oc.Credits = &remain
-			}
-			out = append(out, oc)
-			continue
-		}
+		// 签到对 CN 与 global 都执行：2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包确认
+		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。旅行/开学季/夜猫
+		// 仍由各自循环按 realm 过滤，不在此处放行。
 		if !pace() {
 			return out, ctx.Err()
 		}
