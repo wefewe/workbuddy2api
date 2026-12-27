@@ -238,6 +238,38 @@ func TestChatBadParamsRotatesWithoutPenalty(t *testing.T) {
 	}
 }
 
+// TestChatBadParamsWithRetryDisabledFailsFast 上游明确 retry_policy.retry=false
+// 的 11101 是请求体问题：首遇即 400 透传，不轮转、不罚账号（issue #577）。
+func TestChatBadParamsWithRetryDisabledFailsFast(t *testing.T) {
+	calls := 0
+	raw := `{"code":11101,"msg":"Unmarshal chat params failed with error: json: cannot unmarshal string into Go struct field Request.stop of type []string","retry_policy":{"retry":false}}`
+	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
+		calls++
+		return 400, raw, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[],"stop":"\n\n"}`)))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d body=%s want 400", rec.Code, rec.Body)
+	}
+	if calls != 1 {
+		t.Fatalf("upstream calls=%d want 1 (no rotation)", calls)
+	}
+	if !assertJSONErrorCode(t, rec.Body.String(), "invalid_request") {
+		t.Fatalf("body=%s want invalid_request error code", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "cannot unmarshal string") {
+		t.Fatalf("body=%s should preserve upstream detail", rec.Body)
+	}
+	st, _ := p.Status("u1")
+	if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 {
+		t.Fatalf("request parameter error must not penalize account: %+v", st)
+	}
+}
+
 // TestChatAllBadParams503CarriesUpstreamBody 全部账号都 11101 时 503 文案必须包含
 // 上游原始 11101 信息（不再是空洞的 no_healthy_account）。
 // 现状即透传 lastErr.Error()（含上游 body），本测试把它锁定为回归。

@@ -55,6 +55,7 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	//   - 翻译后删别名字段（上游 Go struct 未知字段宽松，但留着徒增 body 体积与
 	//     排障噪音）。
 	translateMaxCompletionTokens(obj)
+	normalizeStopParameter(obj)
 	// stream_options 仅当 body 未显式带时补 {include_usage: true}（D7）：
 	// 官方 CLI 流式必发该字段，上游据此在末帧返回 usage 用量；显式带则不覆盖。
 	if _, has := obj["stream_options"]; !has {
@@ -138,6 +139,25 @@ func translateMaxCompletionTokens(obj map[string]any) {
 			obj["max_tokens"] = int64(v)
 		}
 	}
+}
+
+// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配为上游 Go
+// 请求的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发送 [""]；
+// 数组与 null 原样保留，其他类型维持现状交给上游校验。
+func normalizeStopParameter(obj map[string]any) {
+	stop, exists := obj["stop"]
+	if !exists {
+		return
+	}
+	value, ok := stop.(string)
+	if !ok {
+		return
+	}
+	if value == "" {
+		delete(obj, "stop")
+		return
+	}
+	obj["stop"] = []string{value}
 }
 
 // effortRank 档位从低到高。

@@ -181,8 +181,15 @@ func RouteNames() []string {
 	return out
 }
 
-// normalizeProxyURL 归一化代理地址：`socks5h://` 与 `socks5://` 等价（Go 的 socks5
-// 拨号本身把域名交给代理解析），统一成 `socks5://`；其余 scheme 原样。
+// normalizeProxyURL 校验并归一化代理地址。
+//
+// `socks5://` 与 `socks5h://` 的 DNS 语义不同（curl 口径，issue #503）：
+//   - socks5://  → 本机解析目标域名，把 IP 交给代理（很多代理的远端 DNS 不可用）；
+//   - socks5h:// → 把域名交给代理解析。
+//
+// 因此不能再像以前那样把 socks5h 归一成 socks5（Go 标准库的 socks5 拨号本身
+// 一律远端解析，会把 socks5:// 也当成 socks5h，导致本机能解析、代理不能解析的
+// 域名全部失败）。scheme 保留原样，由 TransportFor 分别构造。
 func normalizeProxyURL(raw string) (*url.URL, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -193,9 +200,8 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid proxy address: %w", err)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "socks5h":
-		u.Scheme = "socks5"
-	case "socks5", "http", "https":
+	case "socks5", "socks5h", "http", "https":
+		u.Scheme = strings.ToLower(u.Scheme)
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
 	}
@@ -238,7 +244,27 @@ func TransportFor(name string) (*http.Transport, error) {
 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
 	}
 	tr := newTransport()
-	tr.Proxy = http.ProxyURL(u)
+	if strings.EqualFold(u.Scheme, "socks5") {
+		if _, err := socks5HostPort(u); err != nil {
+			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+		}
+		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
+		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
+		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
+		// http.Transport 用原始域名完成。
+		tr.Proxy = nil
+		tr.DialContext = newLocalSocks5Dialer(u)
+	} else {
+		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
+		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
+		if strings.EqualFold(u.Scheme, "socks5h") {
+			u2 := *u
+			u2.Scheme = "socks5"
+			tr.Proxy = http.ProxyURL(&u2)
+		} else {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
 	routes.mu.Lock()
 	if routes.cache == nil {
 		routes.cache = map[string]*http.Transport{}

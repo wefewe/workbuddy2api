@@ -77,6 +77,12 @@ type Config struct {
 		BillingBase string `json:"billing_base"`
 	} `json:"global"`
 
+	// Models 模型访问控制。裸名作用于两域，cn:/global: 只作用于对应域。
+	Models struct {
+		Hidden  []string `json:"hidden"`  // 黑名单：列表隐藏 + 点名拒绝
+		Allowed []string `json:"allowed"` // 白名单：空=不启用；非空时仅允许列表内模型
+	} `json:"models"`
+
 	Upstream struct {
 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -125,6 +131,9 @@ type Config struct {
 		// HTTP2 出站启用 HTTP/2（issue #392）。默认 false：现行 HTTP/1.1 路径经过
 		// 长流/代理/WAF 验证；开启前请确认 SSE 长流与线路代理在目标网络可用。
 		HTTP2 bool `json:"http2"`
+		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
+		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
+		DeviceHeaders string `json:"device_headers"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -171,6 +180,7 @@ type Config struct {
 		LargeRequestBudget int `json:"large_request_budget"`
 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
+		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
 		MaxInFlightGlobal        int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 403 风控分档），0 = 回落 max_in_flight
@@ -247,6 +257,7 @@ func Default() *Config {
 	c.Upstream.UAStyle = "desktop"
 	// 大请求体压缩默认开：省的是本机出口带宽（issue #297 实测 1Mbps 出口下 3MB 差 20s+）。
 	c.Upstream.GzipBody = true
+	c.Upstream.DeviceHeaders = "hub"
 	c.Features.SanitizeBlacklistFingerprints = true
 	reasoningFallback := true
 	c.ReasoningAsContent = &reasoningFallback
@@ -376,6 +387,9 @@ func applyEnv(c *Config) {
 			c.Upstream.HTTP2 = b
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+		c.Upstream.DeviceHeaders = v
+	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
@@ -386,6 +400,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_PROMPT_FILE"); v != "" {
 		c.Prompt.File = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_CROSS_REALM")); v != "" {
+		c.Pool.CrossRealm = v
 	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
@@ -487,6 +504,16 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Pool.CrossRealm)) {
+	case "", "off":
+		c.Pool.CrossRealm = "off"
+	case "merge":
+		c.Pool.CrossRealm = "merge"
+	case "cn_first":
+		c.Pool.CrossRealm = "cn_first"
+	default:
+		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
 	}
 	if c.SessionTTL, err = time.ParseDuration(c.SessionSticky.TTL); err != nil {
 		return fmt.Errorf("session_sticky.ttl: %w", err)
