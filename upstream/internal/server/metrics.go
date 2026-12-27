@@ -124,7 +124,7 @@ func recordChatMetric(s *chatStat, total time.Duration) {
 			mm.genSecSum += gen / 1000.0
 		}
 	}
-	if s.hasCredit {
+	if s.hasCredit && !s.noMetricCredit {
 		mm.credit += s.credit
 	}
 

@@ -13,61 +13,89 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
-// TestGlobalAccountsSkipCheckinTravel gating（活动已放开，见下方两个 activity 用例）：
-// 池内 global 账号在 checkin/travel 两类循环中**零上游调用**；activity 已不再跳过
-// global（PR #45 实测 /v2/report 在 workbuddy.ai code=0 OK）。
-//
-// fake upstream 全路径统计调用数：global 账号若被误放行，会打到 fake server
-// 的 /daily-checkin /buddy/info 等任意路径，调用数即 >0。
-func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
+// TestGlobalAccountCheckinRefreshesCreditsWithoutTravel：
+// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：
+// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin → 200 code=0（+25 积分）。
+// 因此 global 账号与 CN 一样参与签到，并在签到后刷新余额；旅行仍只服务 CN。
+func TestGlobalAccountCheckinRefreshesCreditsWithoutTravel(t *testing.T) {
 	fastTravel(t)
 	fastActivity(t)
 
-	var calls atomic.Int32
+	var calls, checkinCalls, resourceCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
-		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
+		switch r.URL.Path {
+		case "/v2/billing/meter/daily-checkin":
+			checkinCalls.Add(1)
+			if r.Method != http.MethodPost {
+				t.Errorf("global checkin method=%s want POST", r.Method)
+			}
+			_, _ = io.WriteString(w, `{"code":0,"msg":"OK","data":{}}`)
+		case "/billing/meter/get-user-resource":
+			resourceCalls.Add(1)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
 	}))
 	defer srv.Close()
 
 	p := pool.New("")
-	// 显式 realm=global（下行 Domain 兜底场景在 auth 包单测覆盖，这里直接构造 global）。
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up})
 
-	// 签到/旅行循环：global 账号不签到、不旅行，但会做**一次只读余额查询**
-	// （issue #228：否则 pool credits 恒 0，权重里的余额因子失效）。
-	s.CheckinAll()
-	s.RunTravelNow()
+	out, err := s.CheckinAll()
+	if err != nil {
+		t.Fatalf("CheckinAll err=%v", err)
+	}
+	if len(out) != 1 || out[0].Status != CheckinOK {
+		t.Fatalf("out=%+v want one CheckinOK", out)
+	}
+	if out[0].Credits == nil || *out[0].Credits != 100 {
+		t.Errorf("credits=%v want 100 after checkin balance refresh", out[0].Credits)
+	}
+	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
+		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
+	}
 
-	if n := calls.Load(); n != 1 {
-		t.Errorf("global account checkin/travel upstream calls=%d want 1（仅只读余额查询）", n)
+	// 签到放开不等于旅行放开：global 仍在 RunTravelNow 中被跳过。
+	before := calls.Load()
+	s.RunTravelNow()
+	if calls.Load() != before {
+		t.Errorf("global travel issued %d unexpected upstream calls", calls.Load()-before)
 	}
 }
 
-// TestGlobalAccountSkippedListedWithStatus 门控跳过的 global 账号在 CheckinAll
-// 回执里以 skipped(global) 呈现——手动触发时结果可读，不再是"未覆盖"的空白。
-func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
+// TestGlobalAccountAlreadyCheckinOutcome：国际版重复签到返回英文 10001 时，
+// 仍按幂等成功记为 already，并继续刷新余额。
+func TestGlobalAccountAlreadyCheckinOutcome(t *testing.T) {
 	fastTravel(t)
 	fastActivity(t)
 
-	var calls atomic.Int32
+	var calls, checkinCalls, resourceCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
-		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
+		switch r.URL.Path {
+		case "/v2/billing/meter/daily-checkin":
+			checkinCalls.Add(1)
+			_, _ = io.WriteString(w, `{"code":10001,"msg":"Already checked in today"}`)
+		case "/billing/meter/get-user-resource":
+			resourceCalls.Add(1)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
 	}))
 	defer srv.Close()
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up})
 
 	out, err := s.CheckinAll()
@@ -77,14 +105,17 @@ func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
 	if len(out) != 1 || out[0].UID != "g1" {
 		t.Fatalf("out=%+v want 1 row for g1", out)
 	}
-	if out[0].Status != CheckinSkipped {
-		t.Errorf("status=%q want skipped（global 门控回执）", out[0].Status)
+	if out[0].Status != CheckinAlready {
+		t.Errorf("status=%q want already", out[0].Status)
 	}
-	if out[0].Detail != "global" {
-		t.Errorf("detail=%q want global", out[0].Detail)
+	if out[0].Detail != "" {
+		t.Errorf("already 不应回填 detail, got=%q", out[0].Detail)
 	}
-	if calls.Load() != 1 {
-		t.Errorf("upstream calls=%d want 1（仅只读余额查询）", calls.Load())
+	if out[0].Credits == nil || *out[0].Credits != 100 {
+		t.Errorf("credits=%v want 100", out[0].Credits)
+	}
+	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
+		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
 	}
 }
 
