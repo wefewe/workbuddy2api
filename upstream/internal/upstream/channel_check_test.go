@@ -2,14 +2,7 @@ package upstream
 
 import "testing"
 
-// 渠道校验的识别与路径兜底（2026-10-17 用户报告）。
-//
-// 现场：上游对 /v2/chat/completions 新增渠道强校验，被校验到的请求回
-// 「没通过渠道校验，可能不是官方客户端发出的」；而官方客户端走的 /console 端点放行。
-// 此前这类响应要么落通用 4xx（只换号不罚、坏号留在池里次次失败），要么被封套里的
-// `request illegal` 带进「账号被封 → 硬禁用」—— 于是面板上显示「已禁用（需重新登录）」，
-// 用户重扫也没用（凭证从来没问题）。
-//
+// 渠道校验属于请求级拒绝，不能仅凭 request illegal 就要求用户重新登录。
 // 注意：下面这串业务码**一律拼接构造**，不手写整串 —— 它在手抄时极易写成 1138/1128，
 // 而它正是判据本身，抄错会让测试「通过」一个不存在的判据（第一次写这文件就抄错了）。
 var (
@@ -63,14 +56,14 @@ func TestClassifyRoutesChannelCheckToAccountFault(t *testing.T) {
 	// 归账号级是为了让 handler 的 ErrAccountFault 分支接管（那里最先判它、只软冷却）。
 	// 落通用 4xx 的后果是「只换号不罚」：坏号留在池里、每次被选中都失败。
 	if got := Classify(400, channelBody); got != ErrAccountFault {
-		t.Errorf("渠道校验应归 ErrAccountFault（供 handler 软冷却），got %v", got)
+		t.Errorf("渠道校验应归 ErrAccountFault，由 handler 单独处理，got %v", got)
 	}
 }
 
-func TestChatPathsHaveConsoleFallback(t *testing.T) {
-	c := &Client{}
-	paths := c.chatPaths(nil)
-	if len(paths) != 2 || paths[0] != "/v2/chat/completions" || paths[1] != "/console/chat/completions" {
-		t.Fatalf("路径候选应为 [/v2, /console]（/v2 优先，兜底 /console），got %v", paths)
+func TestChannelAndContentRefusalsStopReplay(t *testing.T) {
+	for _, kind := range []ErrKind{ErrAccountFault, ErrContentBlocked, ErrWafBlock, ErrAuthRejected, ErrSoftRate, ErrUpstreamQueue, ErrHardCredit} {
+		if !(&Error{Kind: kind}).StopsReplay() {
+			t.Fatalf("replay permitted for %v", kind)
+		}
 	}
 }

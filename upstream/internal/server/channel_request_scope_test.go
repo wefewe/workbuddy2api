@@ -32,7 +32,7 @@ func TestChannelRejectionIsRequestScoped(t *testing.T) {
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "11128") {
 				t.Fatalf("must expose original channel rejection: status=%d body=%s", rec.Code, rec.Body.String())
 			}
-			if len(accounts) != 1 || calls > 3 {
+			if len(accounts) != 1 || calls != 1 {
 				t.Fatalf("must not rotate the rejected request across accounts: accounts=%v calls=%d", accounts, calls)
 			}
 			for _, st := range p.List() {

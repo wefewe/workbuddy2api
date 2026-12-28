@@ -1,7 +1,7 @@
 // hint.go 网关错误附加说明字段（error.gateway_hint）的单一事实来源。
 //
 // 纪律（任务书 gateway-hint）：
-//   - error.message 永远是上游 body 原文透传（5755fe3 透传原则不动）；
+//   - 普通错误保留上游说明，凭证与账号策略错误仅返回安全摘要。
 //     gateway_hint 只做与 message **并列**的网关视角补充说明，绝不替换/包装 message。
 //   - 文案集中在本文件（一张 Kind 表 + 11133/11135 形态判定），按 ErrKind + 上下文
 //     （请求带图/模型目录能力）映射，不散落 handler 的 if-else。
@@ -10,8 +10,6 @@
 package upstream
 
 import (
-	"encoding/json"
-	"net/http"
 	"strings"
 )
 
@@ -47,6 +45,8 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "request context exceeds the model's limit; reduce history/message size"
 	case ErrImageInvalid:
 		return "image request was rejected by upstream; check image_url format and image data"
+	case ErrUnsupportedContent:
+		return "request contains a content type the model does not accept (e.g. input_audio); convert it to text or remove it"
 	case ErrWafBlock:
 		// 账号级 WAF 403 与 IP 级 fail-fast 同 hint：两者对客户端的动作一致
 		// （等待窗口过去再试，换号/立刻重试无意义）。
@@ -55,10 +55,20 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "rate limited by upstream; retry after reset"
 	case ErrAccountFault:
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
+	case ErrTokenRevoked:
+		return "the upstream token was revoked; sign in again in the manager"
+	case ErrTokenExpired:
+		return "the upstream token expired; check the account login in the manager"
+	case ErrAccountRestricted:
+		return "upstream account access is restricted by security policy; contact upstream support for review"
 	case ErrSessionDead:
-		return "account session expired at upstream; the account is disabled until re-login"
+		return "account session expired at upstream. Check its status and sign in again in the manager"
 	case ErrAuthRejected:
 		return "account credential rejected by upstream (401); the gateway disables this account after repeated hits"
+	case ErrAuthGateway:
+		return "check upstream gateway availability and try again later"
+	case ErrAuthRealm:
+		return "check the account's region and the upstream region settings"
 	case ErrUpstreamQueue:
 		return "upstream model is queueing (peak-hour wait list); switching accounts does not help, retry after the queue clears"
 	case ErrHardCredit:
@@ -103,22 +113,12 @@ func FrameHintFunc(ctxFn func() HintContext) func(string) string {
 	}
 }
 
-// FrameKind 从 SSE error 帧 payload 判定 ErrKind：6004 模型级限流的流式形态
-// （IsModelRateLimit 对帧 JSON 直接命中）优先；其余取帧内 error.message 走
-// Classify（请求级 400 口径）。判不出 → ErrNone（无 hint）。
+// FrameKind evaluates the error envelope without scanning normal completion text.
 func FrameKind(payload string) ErrKind {
-	if IsModelRateLimit(payload) {
-		return ErrSoftRate
+	if ue := HTTPError(200, nil, payload); ue != nil {
+		return ue.Kind
 	}
-	var f struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal([]byte(payload), &f) != nil || f.Error.Message == "" {
-		return ErrNone
-	}
-	return Classify(http.StatusBadRequest, f.Error.Message)
+	return ErrNone
 }
 
 // isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=

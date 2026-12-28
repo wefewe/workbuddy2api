@@ -173,7 +173,7 @@ func TestUsageCreditTotal(t *testing.T) {
 func TestRotationPreservesFullContext(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		if authz == "Bearer at-bad" {
-			return 429, `{"code":6004,"msg":"使用量已超出频率限制，将在 2026-09-12 18:08:12 UTC+8 重置"}`, false
+			return 503, `{"msg":"service temporarily unavailable"}`, false
 		}
 		return 200, sseOK, true
 	})

@@ -76,6 +76,41 @@ func TestTransportForUnknownRouteFails(t *testing.T) {
 	}
 }
 
+func TestCacheRouteTransportAfterReload(t *testing.T) {
+	const old = "http://old.example:80"
+	const fresh = "http://new.example:80"
+	ConfigureProxies(map[string]string{"route": old})
+	t.Cleanup(func() { ConfigureProxies(nil) })
+	// 模拟旧调用已读到地址、还没缓存时，另一个协程先重载了线路表。
+	for _, table := range []map[string]string{nil, {"route": fresh}} {
+		ConfigureProxies(table)
+		if tr, err := cacheRouteTransport("route", old, newTransport()); err == nil || tr != nil {
+			t.Fatal("旧线路已移除或更换地址，不能缓存过期的连接池")
+		}
+	}
+	first, err := TransportFor("route")
+	if err != nil || first == nil {
+		t.Fatal("新配置应可加载")
+	}
+	again, err := cacheRouteTransport("route", fresh, newTransport())
+	if err != nil || again != first {
+		t.Fatal("并发创建连接池只应保留同一份")
+	}
+}
+
+func TestInvalidRouteDoesNotExposeCredentials(t *testing.T) {
+	ConfigureProxies(map[string]string{
+		"port": "http://user:secret@host:badport",
+		"host": "http://user:secret@:8080",
+	})
+	t.Cleanup(func() { ConfigureProxies(nil) })
+	for _, name := range []string{"port", "host"} {
+		if tr, err := TransportFor(name); err == nil || tr != nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s 地址非法，必须返回不含凭据的错误", name)
+		}
+	}
+}
+
 func TestTransportForRejectsBadAddress(t *testing.T) {
 	ConfigureProxies(map[string]string{
 		"bad-scheme": "ftp://x.example:21",

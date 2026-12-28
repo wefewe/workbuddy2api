@@ -116,6 +116,53 @@ func TestChatImageInvalidPassesThroughWithoutRotation(t *testing.T) {
 	}
 }
 
+// TestChatUnsupportedContentPassesThroughWithoutRotation 11101 unsupported
+// content type（input_audio）是请求内容决定的错误：多账号池只调用一次，
+// 400 透传上游原文，不冷却/禁用/累计失败（issue #530）。
+func TestChatUnsupportedContentPassesThroughWithoutRotation(t *testing.T) {
+	const raw = `{"code":11101,"msg":"Parse message failed: unsupported content type at index 4: input_audio","requestId":"req-audio-abc"}`
+	calls := map[string]int{}
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		return http.StatusBadRequest, raw, false
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "audio-a1", AccessToken: "at-audio-1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "audio-a2", AccessToken: "at-audio-2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"mimo-v2.6-pro","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}}]}]}`)))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d body=%s want 400", rec.Code, rec.Body)
+	}
+	var e struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+		t.Fatalf("resp not json: %v body=%s", err, rec.Body)
+	}
+	if e.Error.Code != "unsupported_content" {
+		t.Errorf("code=%q want unsupported_content", e.Error.Code)
+	}
+	if e.Error.Message != raw {
+		t.Errorf("message=%q want raw upstream body passthrough %q", e.Error.Message, raw)
+	}
+	if calls["Bearer at-audio-1"]+calls["Bearer at-audio-2"] != 1 {
+		t.Errorf("upstream calls=%v want exactly 1 (no rotation for unsupported content)", calls)
+	}
+	for _, uid := range []string{"audio-a1", "audio-a2"} {
+		st, _ := p.Status(uid)
+		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 {
+			t.Errorf("%s must not be penalized for request-level content error: %+v", uid, st)
+		}
+	}
+}
+
 // TestChatPromptTooLongSingleAccount 413/404 状态码上的 11115 同样走透传分支
 // （promptTooLongRule 认请求级 4xx 家族）。
 func TestChatPromptTooLongSingleAccount(t *testing.T) {

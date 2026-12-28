@@ -29,7 +29,7 @@ func TestGatewayHintKindMap(t *testing.T) {
 		{"429 soft rate", ErrSoftRate, `{"code":6004,"msg":"rate limited"}`, "rate limited by upstream; retry after reset"},
 		{"6020 queue", ErrUpstreamQueue, `{"code":6020,"msg":"queue.waiting.title"}`, "upstream model is queueing (peak-hour wait list); switching accounts does not help, retry after the queue clears"},
 		{"11140 account fault", ErrAccountFault, `{"code":11140,"msg":"request illegal"}`, "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"},
-		{"12153 session dead", ErrSessionDead, `{"code":12153,"msg":"Offline user session not found"}`, "account session expired at upstream; the account is disabled until re-login"},
+		{"12153 session dead", ErrSessionDead, `{"code":12153,"msg":"Offline user session not found"}`, "account session expired at upstream. Check its status and sign in again in the manager"},
 		{"402 hard credit", ErrHardCredit, `{"code":1,"msg":"余额不足"}`, "account credits exhausted at upstream; waiting for daily check-in to restore"},
 		{"11102 model blocked", ErrModelBlocked, `{"code":11102,"msg":"model [glm-4.6v] service info not found"}`, "upstream has no such model on this backend; switch model or retry on another account"},
 		{"content blocked", ErrContentBlocked, `{"code":11128,"msg":"blocked by security policy"}`, "request content was rejected by content policy; adjust the prompt and retry"},
@@ -173,8 +173,8 @@ func TestStreamHintAttachesGatewayHint(t *testing.T) {
 		return GatewayHint(FrameKind(payload), payload, HintContext{})
 	}
 	rec := httptest.NewRecorder()
-	if err := StreamHint(rec, strings.NewReader(raw), hintFn); err != nil {
-		t.Fatal(err)
+	if ue := requireSSEError(t, StreamHint(rec, strings.NewReader(raw), hintFn)); ue.Kind != ErrSoftRate {
+		t.Fatalf("kind = %s", ue.Kind)
 	}
 	body := rec.Body.String()
 
@@ -222,9 +222,7 @@ func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 	const errFrame = `{"error":{"message":"misc","code":"x"}}`
 	raw := "data: " + errFrame + "\n\ndata: [DONE]\n\n"
 	rec := httptest.NewRecorder()
-	if err := StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }); err != nil {
-		t.Fatal(err)
-	}
+	requireSSEError(t, StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }))
 	if got := rec.Body.String(); !strings.Contains(got, errFrame) || strings.Contains(got, "gateway_hint") {
 		t.Errorf("empty hint must leave frame verbatim: %q", got)
 	}
@@ -234,12 +232,8 @@ func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 func TestStreamHintNilFuncEqualsStream(t *testing.T) {
 	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"m\"}}\n\ndata: [DONE]\n\n"
 	a, b := httptest.NewRecorder(), httptest.NewRecorder()
-	if err := Stream(a, strings.NewReader(raw)); err != nil {
-		t.Fatal(err)
-	}
-	if err := StreamHint(b, strings.NewReader(raw), nil); err != nil {
-		t.Fatal(err)
-	}
+	requireSSEError(t, Stream(a, strings.NewReader(raw)))
+	requireSSEError(t, StreamHint(b, strings.NewReader(raw), nil))
 	if a.Body.String() != b.Body.String() {
 		t.Errorf("nil hintFn must be byte-identical to Stream:\nStream=%q\nStreamHint=%q", a.Body, b.Body)
 	}
