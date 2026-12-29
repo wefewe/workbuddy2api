@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestParseAccountRegionAndLegacyMillisecondExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		body, region string
+		expiry       int64
+	}{
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"","expiresAt":1800000000999},"realm":" GLOBAL "}`, "global", 1800000000},
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"global"},"realm":"global"}`, "global", 0},
+		{`{"uid":"u","accessToken":"at","realm":"CN","expiresAt":1800000000}`, "cn", 1800000000},
+		{`{"uid":"u","accessToken":"at","expiresAt":9223372036854775807}`, "", 0},
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":""}}`, "", 0},
+	} {
+		a, err := Parse([]byte(tc.body))
+		if err != nil || a.RealmStored() != tc.region || a.ExpiresAt != tc.expiry {
+			t.Fatalf("invalid parsed region or expiry: %v", err)
+		}
+	}
+	if _, err := Parse([]byte(`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"cn"},"realm":"global"}`)); err == nil {
+		t.Fatal("ambiguous nested account region accepted")
+	}
+}
+
 // withGlobalEnabled 临时打开 global realm 开关（生产缺省即开，此辅助仅显式确保），
 // 测试结束复位为开启态（缺省）。
 func withGlobalEnabled(t *testing.T) {

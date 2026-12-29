@@ -213,10 +213,12 @@ type fakeUpstream struct {
 func (f *fakeUpstream) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			f.checkinCalls.Add(1)
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			// remain 需 <= size（upstream 取数钳 [0,size]：脏数据 remain>size 会被钳到
 			// size——上游真实数据恒一致，R-C 实测 Cycle{17,482,500}）。
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":` +
@@ -360,14 +362,23 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 		t.Fatalf("precondition: 前 2 次不应禁用: %+v", st)
 	}
 	s.RunKeepaliveNow() // 刷新成功 → 清计数
+	s.RunKeepaliveNow() // 新令牌刚签发，不应立刻重复刷新。
+	if st, _ := p.Status("u1"); st.Disabled || st.AuthFailures != 0 || fails.Load() != 3 {
+		t.Fatalf("成功应清零失败计数且新令牌不应重刷: calls=%d status=%+v", fails.Load(), st)
+	}
+	// 模拟一小时过去，令牌已到期，再检验下一轮连续失败计数。
+	a.Lock()
+	a.ExpiresAt = time.Now().Unix() - 1
+	a.RefreshSucceededAt = a.ExpiresAt - 3600
+	a.Unlock()
 	// 接下来连续 2 次 12153：从新计数重新算，仍不应禁用（历史计数已清）。
 	s.RunKeepaliveNow() // 12153 #1（新计数）
 	s.RunKeepaliveNow() // 12153 #2（新计数）
-	if st, _ := p.Status("u1"); st.Disabled {
+	if st, _ := p.Status("u1"); st.Disabled || st.AuthFailures != 2 || fails.Load() != 5 {
 		t.Fatalf("刷新成功清计数后连续 2 次 12153 不应禁用: %+v", st)
 	}
 	s.RunKeepaliveNow() // 12153 #3（新计数）→ 禁用
-	if st, _ := p.Status("u1"); !st.Disabled {
+	if st, _ := p.Status("u1"); !st.Disabled || fails.Load() != 6 {
 		t.Fatalf("新计数第 3 次 12153 应禁用: %+v", st)
 	}
 }
@@ -396,27 +407,34 @@ func TestCheckinErrorDoesNotCrash(t *testing.T) {
 // checkinStub 配置化的签到上游：可控制签到响应（ok/already/fail）、刷新是否失败、
 // 余额返回值。各分支命中后 atomic 计数，便于并发安全断言。
 type checkinStub struct {
-	checkinBody    string // /daily-checkin 返回的完整 body（含 code/msg）
-	checkinStatus  int    // /daily-checkin HTTP 状态码（0=200）
-	refreshFail    bool   // /token/refresh 是否失败（返回 12153 session dead）
-	refreshCalls   atomic.Int32
-	resourceRemain int64
+	checkinBody        string // /daily-checkin 返回的完整 body（含 code/msg）
+	checkinStatus      int    // /daily-checkin HTTP 状态码（0=200）
+	refreshFail        bool   // /token/refresh 是否失败（返回 12153 session dead）
+	refreshUnavailable bool   // 临时网关故障，不含认证或等待信号
+	refreshCalls       atomic.Int32
+	resourceRemain     int64
 }
 
 func (s *checkinStub) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			if s.checkinStatus != 0 {
 				w.WriteHeader(s.checkinStatus)
 			}
 			w.Write([]byte(s.checkinBody))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			// remain 需 <= size（upstream 取数钳 [0,size]，见 fakeUpstream 同名注释）。
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":` +
 				jsonI64(s.resourceRemain) + `,"CycleCapacityUsed":0}]}}}}`))
 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
 			s.refreshCalls.Add(1)
+			if s.refreshUnavailable {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			if s.refreshFail {
 				w.WriteHeader(401)
 				w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
@@ -495,20 +513,20 @@ func TestCheckinAllFail(t *testing.T) {
 	}
 }
 
-// TestCheckinRetryTransient10001 issue #256：上游 500 + code 10001"签到失败，
-// 请稍后重试"属于短时限流，退避重试后成功，不应直接记 fail 等下一轮定时。
-func TestCheckinRetryTransient10001(t *testing.T) {
+// 仅无等待或拒绝信号的服务故障可以重新查询状态，10001 另测。
+func TestCheckinRetryTransientGateway(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			if calls.Add(1) < 3 {
-				w.WriteHeader(500)
-				w.Write([]byte(`{"code":10001,"msg":"签到失败，请稍后重试","requestId":"x"}`))
+				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
 		default:
 			http.Error(w, "not found", 404)
@@ -530,7 +548,7 @@ func TestCheckinRetryTransient10001(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	if got := calls.Load(); got != 3 {
-		t.Errorf("daily-checkin calls=%d want 3（前两次 10001 退避重试）", got)
+		t.Errorf("daily-checkin calls=%d want 3（前两次 502 退避重试）", got)
 	}
 	if out[0].Status != CheckinOK {
 		t.Errorf("status=%q want ok（重试后成功）", out[0].Status)
@@ -563,11 +581,13 @@ func TestCheckinNoRetryOnHardFailure(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			calls.Add(1)
 			w.WriteHeader(400)
 			w.Write([]byte(`{"code":10000,"msg":"参数错误"}`))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`))
 		default:
 			http.Error(w, "not found", 404)
@@ -593,16 +613,17 @@ func TestCheckinNoRetryOnHardFailure(t *testing.T) {
 	}
 }
 
-// TestCheckinRetryableClassification 只有 HTTP 5xx 与业务码 10001 才值得重试。
+// TestCheckinRetryableClassification 只有 HTTP 5xx 才值得重试；10001 是歧义软拒绝，
+// 不再自动追打（风控复盘 2026-12-17）。
 func TestCheckinRetryableClassification(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
 		want bool
 	}{
-		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
+		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Code: "10001"}, false},
 		{"http502-empty", &upstream.Error{Kind: upstream.ErrServer, Status: 502, Msg: ``}, true},
-		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
+		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, false},
 		{"code10000", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10000,"msg":"参数错误"}`}, false},
 		{"code12153", &upstream.Error{Kind: upstream.ErrSessionDead, Status: 401, Msg: `{"code":12153,"msg":"Offline user session not found"}`}, false},
 		{"plain", errors.New("dial tcp: timeout"), false},
@@ -683,15 +704,15 @@ func TestCheckinAllRefreshBeforeExpiry(t *testing.T) {
 // TestCheckinAllRefreshFlakyContinues 刷新抖动失败但 token 未真过期 → 继续签到（不阻断）。
 func TestCheckinAllRefreshFlakyContinues(t *testing.T) {
 	stub := &checkinStub{
-		checkinBody:    `{"code":0,"msg":"ok","data":{}}`,
-		refreshFail:    true,
-		resourceRemain: 100,
+		checkinBody:        `{"code":0,"msg":"ok","data":{}}`,
+		refreshUnavailable: true,
+		resourceRemain:     100,
 	}
 	srv := stub.server()
 	defer srv.Close()
 	p := pool.New("")
 	// token 5 分钟后过期（在窗口内 → 尝试刷新），但 NeedsRefresh(0) 仍 false（未真过期）。
-	// 刷新返回 12153 但不是真 session dead 的终态——token 仍有效，继续签到。
+	// 502 不包含认证失败或等待要求，原令牌仍有效，继续签到。
 	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt",
 		ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
 	p.Add(a)
@@ -774,6 +795,7 @@ func TestRunKeepaliveBackfillsRealm(t *testing.T) {
 		fixture   string
 		filename  string
 		wantRealm string
+		conflict  bool
 	}{
 		{
 			name:      "老 global 落盘补 global",
@@ -792,6 +814,7 @@ func TestRunKeepaliveBackfillsRealm(t *testing.T) {
 			fixture:   `{"auth":{"accessToken":"old","refreshToken":"rt","expiresAt":1,"domain":"www.workbuddy.ai","realm":"cn"},"account":{"uid":"c2"}}`,
 			filename:  "workbuddy-c2.json",
 			wantRealm: "cn",
+			conflict:  true,
 		},
 	}
 	for _, c := range cases {
@@ -815,13 +838,23 @@ func TestRunKeepaliveBackfillsRealm(t *testing.T) {
 			srv := f.server()
 			defer srv.Close()
 			up := &upstream.Client{
-				HTTP:          srv.Client(),
-				ChatBaseCN:    srv.URL,
-				BillingBaseCN: srv.URL,
+				HTTP:              srv.Client(),
+				GlobalEnabled:     true,
+				ChatBaseCN:        srv.URL,
+				ChatBaseGlobal:    srv.URL,
+				BillingBaseCN:     srv.URL,
+				BillingBaseGlobal: srv.URL,
 			}
 			s := New(Config{Pool: p, Upstream: up})
 
 			s.RunKeepaliveNow()
+			if c.conflict {
+				raw, err := os.ReadFile(fp)
+				if err != nil || string(raw) != c.fixture || f.refreshCalls.Load() != 0 {
+					t.Fatal("conflicting region was dispatched or rewritten")
+				}
+				return
+			}
 			if f.refreshCalls.Load() != 1 {
 				t.Fatalf("refresh calls=%d", f.refreshCalls.Load())
 			}

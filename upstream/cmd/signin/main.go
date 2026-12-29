@@ -51,7 +51,7 @@ func main() {
 	okN, alreadyN, failN := 0, 0, 0
 	for _, f := range files {
 		r := row{file: filepath.Base(f)}
-		raw, err := os.ReadFile(f)
+		raw, err := auth.ReadAuthFile(f)
 		if err != nil {
 			r.status, r.detail = "LOAD_ERR", err.Error()
 			rows = append(rows, r)
@@ -68,8 +68,8 @@ func main() {
 		a.FilePath = f
 		r.uid, r.nick = a.UID, a.Nickname
 
-		// refresh 过期 token
-		if a.NeedsRefresh(2 * 3600) {
+		// 与定时签到共用提前窗口，短寿命令牌仍由 NeedsRefresh 限制。
+		if a.NeedsRefresh(auth.CheckinRefreshSkew) {
 			if err := up.RefreshToken(a); err != nil {
 				r.status = refreshStatusOf(err)
 				r.detail = "refresh: " + short(err.Error())
@@ -77,14 +77,10 @@ func main() {
 				failN++
 				continue
 			}
-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
-			a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("signin %s save: %v", a.UID, err)
-			}
 		}
 
-		err = up.DailyCheckin(a)
+		current := func() bool { return signinCurrent(a) }
+		err = up.DailyCheckinIfCurrent(a, current)
 		r.status = checkinStatusOf(err)
 		if err != nil {
 			r.detail = short(err.Error())
@@ -96,6 +92,13 @@ func main() {
 			alreadyN++
 		default:
 			failN++
+		}
+		// 活动未确认或上游明确拒绝时，不额外发起余额请求。
+		var ue *upstream.Error
+		if !current() || errors.Is(err, upstream.ErrCheckinStatus) ||
+			errors.As(err, &ue) && (upstream.StopAuthDispatch(ue.Kind) || ue.Kind == upstream.ErrSoftRate || ue.Status == 429) {
+			rows = append(rows, r)
+			continue
 		}
 		// 顺手查余额
 		if remain, qerr := up.UserResource(a); qerr == nil {
@@ -116,6 +119,12 @@ func main() {
 			logfmt.Truncate(r.uid, 36), logfmt.Truncate(r.nick, 11), r.status, remain, r.detail)
 	}
 	fmt.Printf("\ntotal=%d ok=%d already=%d fail=%d\n", len(rows), okN, alreadyN, failN)
+}
+
+// 从命令行直接 Parse 的凭证首次校验时尚无文件版本，需按实际路径复核并建立基线。
+func signinCurrent(a *auth.Auth) bool {
+	latest, err := a.ReadRefreshSession()
+	return err == nil && a.SameLoadedFile(latest) && a.AccessTokenValue() == latest.AccessTokenValue()
 }
 
 // idempotentCodes 幂等/不适用**业务码数字**（裸数字，同时覆盖 doJSON 拼出的
@@ -177,6 +186,9 @@ var bareMarkers = []string{"今天已签到", "今日已签到", "已签到", "�
 // 双输入：*upstream.Error 走结构化 Msg 全量匹配；其他错误回退 bareMatch（仅中文文案，
 // 排除英文短词，见 bareMarkers——避免传输层文本误命中）。
 func isAlready(err error) bool {
+	if errors.Is(err, upstream.ErrCheckinStatus) {
+		return false
+	}
 	var ue *upstream.Error
 	if errors.As(err, &ue) {
 		return idempotentMatch(ue.Msg)

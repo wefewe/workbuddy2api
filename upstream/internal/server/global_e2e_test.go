@@ -262,32 +262,16 @@ func TestGlobalE2ER9CreditIsomorphic(t *testing.T) {
 // 模糊项实录补齐（Task 4）：全部走真实 global 账号只读探测 + 结论文案
 // ============================================================================
 
-// TestGlobalE2ER1BillingNoV2 billing 路径定序：/billing/meter/get-user-resource
-// （无 /v2 前缀）→ 2xx 确认。修复前不确定该号走无 /v2 是否 200，现在锚定为结论。
+// TestGlobalE2ER1BillingNoV2 检查新版资源汇总的可用性，不记录账单原文。
 func TestGlobalE2ER1BillingNoV2(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short mode")
 	}
 	cl := e2eChatClient()
 	a := loadSSEGlobalAcct(t)
-	timestamp := time.Now()
-	body := map[string]any{
-		"PageNumber":               1,
-		"PageSize":                 100,
-		"ProductCode":              "p_tcaca",
-		"Status":                   []int{0, 3},
-		"PackageEndTimeRangeBegin": timestamp.Format("2006-01-02 15:04:05"),
-		"PackageEndTimeRangeEnd":   timestamp.Add(365 * 101 * 24 * time.Hour).Format("2006-01-02 15:04:05"),
-	}
-	raw, _ := json.Marshal(body)
-	status, respBody := sseDoProbe(cl, a, http.MethodPost, sseE2EBase+"/billing/meter/get-user-resource",
-		func(req *http.Request, ac *auth.Auth) { cl.BillingHeaders(req, ac) }, raw)
-	if status >= 200 && status < 300 {
-		t.Logf("R1 结论: /billing/meter/get-user-resource（无 /v2）→ %d 确认（global 无 /v2 直通）", status)
-	} else {
-		t.Logf("R1 结论: /billing/meter/get-user-resource（无 /v2）→ %d 未确认", status)
-	}
-	t.Logf("R1 body: %s", strings.TrimSpace(string(respBody))[:min(300, len(strings.TrimSpace(string(respBody))))])
+	status, _ := sseDoProbe(cl, a, http.MethodPost, sseE2EBase+"/billing/meter/get-user-resource-summary",
+		func(req *http.Request, ac *auth.Auth) { cl.BillingHeaders(req, ac) }, []byte("{}"))
+	t.Logf("billing summary HTTP %d", status)
 }
 
 // TestGlobalE2ER2ChatV2 chat 路径 /v2/chat/completions → 200 + SSE 流（已通，补锚定）。

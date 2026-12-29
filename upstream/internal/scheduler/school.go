@@ -109,9 +109,8 @@ func runScriptContext(ctx context.Context, name, root string, commands [][]strin
 // 两个脚本的 load_auth 都接受 `workbuddy*.json` 文件名，因此过滤逻辑只存在于
 // 一处，也不需要改脚本本身。
 //
-// 取号池**全量**（含冷却 / 自动禁用）而不是 healthy 子集：脚本此前的覆盖范围是
-// 「auths 目录里的每个账号」，换实现不能顺手把冷却中的号排除掉 —— 那会让
-// 「不参与任务」这个开关悄悄改变其它语义。
+// 保留普通调度冷却及手动摘除的既有语义。自动禁用、已到期和安全暂停
+// 不交给脚本，避免后台继续使用已被拒绝的会话。
 //
 // Pool 为空（仅测试构造）时返回 nil，调用方保持原来的 ALL 行为。
 func (s *Scheduler) taskAccountFiles() []string {
@@ -121,7 +120,8 @@ func (s *Scheduler) taskAccountFiles() []string {
 	var out []string
 	for _, st := range s.cfg.Pool.List() {
 		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.SkipTasks {
+		// 两个脚本只接入国内版接口，传参时即按凭据归属隔离。
+		if !s.taskAccessReady(a) || a.NativeRealm() != "cn" {
 			continue
 		}
 		name := strings.TrimSpace(a.FilePath)
@@ -141,7 +141,7 @@ func (s *Scheduler) RunSchoolNow() { s.runSchool(context.Background()) }
 func (s *Scheduler) runSchool(ctx context.Context) {
 	if s.cfg.Pool != nil {
 		for _, account := range s.cfg.Pool.List() {
-			if s.cfg.Pool.RiskPaused(account.UID) {
+			if account.Realm == "cn" && !account.RealmUnavailable && s.cfg.Pool.RiskPaused(account.UID) {
 				log.Printf("scheduled school skipped: token refresh safety pause")
 				return
 			}
@@ -169,7 +169,7 @@ func (s *Scheduler) RunCatNow() { s.runCat(context.Background()) }
 func (s *Scheduler) runCat(ctx context.Context) {
 	if s.cfg.Pool != nil {
 		for _, account := range s.cfg.Pool.List() {
-			if s.cfg.Pool.RiskPaused(account.UID) {
+			if account.Realm == "cn" && !account.RealmUnavailable && s.cfg.Pool.RiskPaused(account.UID) {
 				log.Printf("scheduled cat skipped: token refresh safety pause")
 				return
 			}

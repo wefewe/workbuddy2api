@@ -72,7 +72,8 @@ func main() {
 	}
 	log.Printf("activity count=%d", c.Schedule.ActivityReportCount)
 
-	auths, err := auth.LoadDir(c.AuthDir)
+	// 一次性命令无法等待挂载恢复。读取失败时中止，避免覆盖共享状态。
+	auths, err := auth.LoadDirWithReader(c.AuthDir, auth.ReadAuthFile)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
 	}
