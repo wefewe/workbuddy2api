@@ -199,6 +199,8 @@ func TestRunBatchFiresKindsInParallel(t *testing.T) {
 	var checkinCalls, reportCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			checkinCalls.Add(1)
 			// 窗口内等 report 信号：并行时 report 在 checkin 进行中可达；
@@ -209,7 +211,7 @@ func TestRunBatchFiresKindsInParallel(t *testing.T) {
 			case <-time.After(2 * time.Second):
 			}
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":100,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
 		case strings.HasSuffix(r.URL.Path, "/v2/report"):
 			reportCalls.Add(1)

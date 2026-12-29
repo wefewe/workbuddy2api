@@ -141,6 +141,7 @@ func (p *Pool) load() {
 		return
 	}
 	p.applyAccountsLocked(sf.Accounts)
+	p.primary = sf.Primary
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -166,8 +167,13 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		// （旧文件的 success_ema/error_ema 字段在 stateAccount 已删除，读取时被
 		// JSON 解码自然忽略——无害遗留，不反推不迁移；成功率 EMA 因子已删。）
+		if s.RefreshAt != nil && (s.BillingID == "" || *s.RefreshAt < 0 || *s.RefreshAt > now.Unix()) {
+			s.RefreshAt = nil // 旧快照没有可核实的归属，异常墙钟也不能作为回滚依据。
+		}
 		e := &entry{
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+			fileID:           s.FileID,
+			billingID:        s.BillingID,
 			credits:          s.Credits,
 			disabled:         s.Disabled,
 			reason:           s.Reason,
@@ -175,6 +181,8 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			manualReason:     s.ManualReason,
 			refreshRisk:      cloneRefreshRisk(s.RefreshRisk),
 			until:            s.Until,
+			creditWait:       s.CreditWait,
+			rateLimit:        s.activeRateLimit(now),
 			coolKind:         s.CoolKind,
 			successCount:     s.SuccessCount,
 			errTotal:         errTotal,
@@ -182,6 +190,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			lastSuccess:      s.LastSuccess,
 			softStreak:       s.SoftStreak,
 			sessionDeadFails: s.SessionDeadFails,
+			refreshAt:        s.RefreshAt,
 			consecutiveFails: s.ConsecutiveFails,
 			creditsExpiring:  expiring,
 		}
@@ -263,6 +272,57 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
+	p.primary = s.Primary
+}
+
+// ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
+// SyncToDir 在本地与 Redis 恢复之后执行，空池稍后热加载也走这里。
+// 新增凭证不置 dirty，首次使用前可能一直没有 state.json；原生 Windows
+// 的强制退出也不会触发 Flush。这里只补缺，不更改已有文件或 Redis 快照。
+func (p *Pool) ensureInitialStateLocked() {
+	if p.stateFp == "" || len(p.byUID) == 0 {
+		return
+	}
+	if _, err := os.Lstat(p.stateFp); err == nil {
+		return
+	} else if !os.IsNotExist(err) {
+		p.notePersistFail(err)
+		return
+	}
+	if err := publishInitialState(p.stateFp, p.stateOverviewLocked()); err != nil {
+		p.notePersistFail(err)
+	}
+}
+
+// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
+// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
+func publishInitialState(path string, sf stateFile) error {
+	raw, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".initial-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), path); os.IsExist(err) {
+		return nil
+	}
+	return err
 }
 
 // saveLocked 把内存状态原子落盘（tmp + rename），并 fire-and-forget 镜像一份快照
@@ -274,7 +334,7 @@ func (p *Pool) saveLocked() {
 	sf := p.stateOverviewLocked()
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
-		p.notePersistFail(err)
+		p.retrySaveLocked(err)
 		return
 	}
 	if dir := filepath.Dir(p.stateFp); dir != "" {
@@ -282,11 +342,11 @@ func (p *Pool) saveLocked() {
 	}
 	tmp := p.stateFp + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		p.notePersistFail(err)
+		p.retrySaveLocked(err)
 		return
 	}
 	if err := os.Rename(tmp, p.stateFp); err != nil {
-		p.notePersistFail(err)
+		p.retrySaveLocked(err)
 		return
 	}
 	if p.persistFails > 0 {
@@ -319,6 +379,14 @@ func (p *Pool) notePersistFail(err error) {
 	p.persistFails++
 }
 
+func (p *Pool) retrySaveLocked(err error) {
+	// Flush/后台写入在尝试前已取走 dirty。失败后保留待落盘状态，
+	// 即使没有后续请求也能在下一次定时写入或正常退出时恢复。
+	// 初次创建快照只允许补缺，不得把该操作升级为覆盖写。
+	p.dirty.Store(true)
+	p.notePersistFail(err)
+}
+
 // persistFailDiag 收集落盘失败时的环境诊断信息：目录是否存在、权限/属主、
 // 当前进程 uid/gid，并给出对齐修复建议。供首错详报，定位 issue #52 这类
 // bind mount 目录属主不匹配导致不可写的场景。
@@ -347,8 +415,15 @@ func persistFailDiag(stateFp string) string {
 // （惰性清理僵尸 reason）。disabled 账号的 reason 是禁用原因，照常保留。落盘（stateOverviewLocked）
 // 与 status（statusOf）共用本判断，避免两条路径口径不一致导致 reason 残留（最多 5s 落盘窗口）。
 func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason string) {
+	if !e.disabled && e.reason == "" && e.creditCooling(now) {
+		// 重登清除的是授权失败原因。余额冷却沿用原截止时间。
+		return e.coolKind, "余额不足"
+	}
 	if e.disabled || (!e.until.IsZero() && now.Before(e.until)) {
 		return e.coolKind, e.reason
+	}
+	if r := e.rateLimit.active(now); r != nil {
+		return CoolSoft, r.Reason
 	}
 	return 0, ""
 }
@@ -357,7 +432,15 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
-	for uid, e := range p.byUID {
+	for _, realm := range []string{"cn", "global"} {
+		if uid := p.primary[realm]; uid != "" {
+			if sf.Primary == nil {
+				sf.Primary = make(map[string]string)
+			}
+			sf.Primary[realm] = uid
+		}
+	}
+	for uid, e := range p.stateEntriesLocked() {
 		// 模型级冷却落盘（复用既有落盘循环，不新增遍历）。只写 Until 在未来的条目，
 		// 与恢复时过期过滤同口径——落盘即清理，避免 state.json 残留已过期条目。
 		var mcs map[string]stateModelCooldown
@@ -424,6 +507,8 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		// 与 statusOf（state.go）共用 cooledReasonLocked，保证落盘与查询同口径。
 		coolKind, reason := cooledReasonLocked(e, now)
 		sf.Accounts[uid] = stateAccount{
+			FileID:           e.fileID,
+			BillingID:        e.billingID,
 			Credits:          e.credits,
 			Disabled:         e.disabled,
 			Reason:           reason,
@@ -431,6 +516,8 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			ManualReason:     e.manualReason,
 			RefreshRisk:      cloneRefreshRisk(e.refreshRisk),
 			Until:            e.until,
+			CreditWait:       e.creditWait && now.Before(e.until),
+			RateLimit:        e.rateLimit.active(now),
 			CoolKind:         coolKind,
 			SuccessCount:     e.successCount,
 			ErrTotal:         e.errTotal,
@@ -438,11 +525,12 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			LastErr:          e.lastErr,
 			SoftStreak:       e.softStreak,
 			SessionDeadFails: e.sessionDeadFails,
+			RefreshAt:        e.refreshAt,
 			ConsecutiveFails: e.consecutiveFails,
 			DegradeUntil:     degradeUntil,
 			BreakerUntil:     breakerUntil,
 			RetryCount:       retryCount,
-			CreditsExpiring:  e.creditsExpiring,
+			CreditsExpiring:  e.savedExpiring(),
 			ModelCooldowns:   mcs,
 			ModelCosts:       mcosts,
 		}

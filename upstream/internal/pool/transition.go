@@ -8,23 +8,14 @@
 //
 // 迁移矩阵（事件 → 动作 → 字段）：
 //
-//	disabled           ← disableLocked（Disable / NoteSessionDead 达阈）
-//	manualDisabled     ← setManualDisabledLocked（运维端点 / CLI；只置位不清其他维度）
-//	until/coolKind     ← Cooldown(CoolSoft/Hard，固定时长) / CooldownSoftRate / CooldownSoftForModel 无解析分支
-//	modelCooldowns     ← CooldownSoftForModel 有解析分支；被 disableLocked/Cooldown/clearCoolingLocked 清
-//	breakerUntil       ← recordBreakerFailureLocked（NoteError 喂入）；NoteSuccess 清
-//	softStreak         ← CooldownSoftRate / CooldownSoftForModel 无解析分支；NoteSuccess/reviveCoolingLocked 清
-//	sessionDeadFails   ← NoteSessionDead；ClearSessionDead/NoteSuccess/ReviveDisabled 清
-//
-// 关键正交性（疑点 4 修正）：
-//   - 冷却域（until/coolKind/softStreak/modelCooldowns）与熔断器（fails/retryCount/
-//     breakerUntil）正交：冷却管「近期被限流/余额耗尽」，熔断管「反复 5xx 失败」。
-//     disableLocked 只清冷却域、不动熔断——禁用是授权/session 终态，不应覆盖熔断观测。
-//   - clearCoolingLocked 是「冷却域归零」的单一来源，被 disableLocked 与
-//     reviveCoolingLocked（签到解冻）共用，二者对冷却域的处置因此永远一致。
-//   - manualDisabled 与 disabled 各自独立：前者是运维意图（只能由运维入口清除），
-//     后者是系统判定（可被签到解冻/refresh 等路径自动撤销）。二者都不清对方，
-//     并存时 /status 分别透出（见 entry.go Status.manual_disabled/disabled 注释）。
+//	disabled          ← disableLocked（禁用原因优先，重登不能清除限流）
+//	manualDisabled    ← setManualDisabledLocked（只清理运维自身的停用标志）
+//	until/coolKind    ← Cooldown、CooldownSoftRate（余额与本地退避）
+//	rateLimit         ← CooldownSoftRate（已知恢复时间需独立保存）
+//	modelCooldowns    ← CooldownSoftForModel、BlockModelBackoff
+//	breakerUntil      ← recordBreakerFailureLocked、NoteSuccess
+//	softStreak        ← CooldownSoftRate、NoteSuccess、reviveCoolingLocked
+//	sessionDeadFails  ← NoteSessionDead、ClearSessionDead、NoteSuccess、ReviveDisabled
 package pool
 
 import "time"
@@ -36,39 +27,42 @@ import "time"
 // 调用方必须已持有 p.mu。
 func (e *entry) clearCoolingLocked() {
 	e.until = time.Time{}
+	e.creditWait = false
 	e.coolKind = 0
 	e.reason = ""
 	e.softStreak = 0
 	e.pruneExpiredModelCooldowns(time.Now())
 }
 
-// disableLocked 禁用迁移：置 disabled 并清冷却域（禁用是比冷却更强的不可用终态）。
-//
-// 疑点 4 修正：旧 Disable 只置 disabled+reason，不碰 until/modelCooldowns/softStreak，
-// 会出现「disabled=true 但 cooling=true / 残留 modelCooldowns」的一致性问题——一个
-// 先被硬冷却（到次日 04:00）再被禁用的账号会同时呈现两种状态。禁用后冷却无意义
-// （账号已退出选号，冷却截止不再被读取），故一并清空。
-//
-// 熔断器保留：熔断是「连续 5xx 失败」信号（与授权/会话无关），禁用后再复活时
-// 熔断观测仍有效，不应被禁用覆盖。
+// disableLocked 记录终态原因，清理本地退避。熔断和服务端限流单独计时。
+// 新令牌仅证明登录成功。重登不能证明余额已恢复或模型限额已重置。
 func (p *Pool) disableLocked(e *entry, reason string) {
-	e.clearCoolingLocked()
-	e.modelCooldowns = nil
+	now := time.Now()
+	reauth := isReauthReason(reason)
+	if reauth && e.creditCooling(now) {
+		// 旧快照的短余额窗口可能仅靠原因识别，需在改写禁用原因前固定类型。
+		e.creditWait = e.coolKind == CoolSoft
+		e.softStreak = 0
+		e.pruneExpiredModelCooldowns(now)
+	} else {
+		e.clearCoolingLocked()
+	}
+	if !reauth {
+		e.modelCooldowns = nil
+	}
 	e.disabled = true
 	e.reason = reason
 	p.dirty.Store(true)
 }
 
-// reviveCoolingLocked 只清冷却域（until/coolKind/reason/softStreak/modelCooldowns）
-// 并更新 credits，不动熔断器（fails/retryCount/breakerUntil）。签到解冻走这里：
-// 签到成功只证明余额恢复与 billing 通道健康，不证明 chat 通道健康，熔断（连续 5xx
-// 信号）不应被签到覆盖。
-// softStreak 属冷却域（与 until/coolKind 同域），随冷却一并清零——与「解冻只清冷却
-// 不清熔断」的既有 C5 语义一致；硬冷却（CoolHard）本就不参与 streak，这里清的是
-// 历史软冷却累积。调用方必须已持有 p.mu。
+// reviveCoolingLocked 只解除余额相关的等待和本地退避，保留独立的账号限流、
+// 模型限流和熔断。账号仍限流时同步传统字段，方便旧版状态读取者识别。
 func (p *Pool) reviveCoolingLocked(e *entry, credits int64) {
 	e.credits = credits
 	e.clearCoolingLocked()
+	if r := e.rateLimit.active(time.Now()); r != nil {
+		e.until, e.coolKind, e.reason = r.Until, CoolSoft, r.Reason
+	}
 }
 
 // setManualDisabledLocked 手动停用迁移（运维入口）：只置 manualDisabled + 原因，

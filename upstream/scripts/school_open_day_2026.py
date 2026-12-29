@@ -13,12 +13,11 @@
   账号参数为 auths/workbuddy-<uid8>.json 的 uid 前缀，可多个；缺省或 ALL 即全部。
 
 参数：
-  accounts        uid 前缀（可多个）或 ALL；--token 时可不传
+  accounts        已启用账号的文件名、唯一 uid 前缀（可多个）或 ALL
   --list          只读盘点（默认行为）
   --run           执行点亮/领取动作（需 --yes 放行写）
   --lottery-only  只抽奖不做任务（任务已全领时的日常补抽）
   --yes           放行写操作（配合 --run / --lottery-only）
-  --token         显式覆盖 token（不同源凭证逃生门），可用 --uid 指定日志 uid
   --gap           写动作间隔秒数（默认 1.5，最小 1.0）
 
 风险提示：
@@ -34,6 +33,8 @@
 账号凭证位于 auths/ 目录下 workbuddy-<uid8>.json。
 """
 import sys, os, json, time, hashlib, argparse, glob, uuid, urllib.request, urllib.error
+
+WB_ACTIVITY_API = 2
 
 # Windows 中文区域的 stdout 默认按 ANSI 代码页（cp936）编码：账号昵称里带 emoji
 # （🏅）时，打印昵称的那一行会抛 UnicodeEncodeError，整个脚本就死在那儿
@@ -83,7 +84,6 @@ KNOWN_TASKS = {
 }
 
 # 活动接口成功判据：返回 code===0 视为成功
-OK_CODES = (0,)
 
 # 抽奖转盘奖品映射（/config prizes 返回的 prize_code -> 标签）：
 # school_credit_6=6积分 / school_credit_66=66积分，school_voucher_* 为实物券
@@ -112,11 +112,6 @@ def derive_id(auth, salt):
     return hashlib.md5(f"{salt}:{auth['uid']}".encode()).hexdigest()[:36]
 
 
-def mask(token):
-    """脱敏 token，仅留首 8 位。"""
-    return (token[:8] + "...") if token else "(none)"
-
-
 def _build_headers(token, extra=None):
     """组装小程序域请求头（Authorization Bearer + 可选 extra 覆盖）。"""
     h = {
@@ -134,7 +129,7 @@ def _parse_response(status, raw_bytes):
     try:
         return status, json.loads(raw_bytes.decode("utf-8", "replace"))
     except Exception:
-        return status, {"raw": raw_bytes.decode("utf-8", "replace")[:300]}
+        return status, {}
 
 
 def _request(token, method, url, body=None, headers=None, timeout=30):
@@ -142,17 +137,23 @@ def _request(token, method, url, body=None, headers=None, timeout=30):
     req = urllib.request.Request(url, data=data, headers=_build_headers(token, headers),
                                  method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return _parse_response(r.status, r.read())
+        with tc.open_task_request(req, timeout=timeout) as r:
+            status, result = _parse_response(r.status, r.read())
     except urllib.error.HTTPError as e:
-        return _parse_response(e.code, e.read())
-    except urllib.error.URLError as e:
-        raise TransientError(repr(e.reason))
+        with e:
+            status, result = _parse_response(e.code, e.read())
+    except tc.TaskStopped:
+        raise
     except Exception as e:
-        raise TransientError(repr(e))
+        raise TransientError(type(e).__name__) from e
+    tc.stop_on_rejection(status, result)
+    return status, result
 
 
 def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.0):
+    # 超时或 5xx 并不能证明服务端未处理写操作，禁止再次写入。
+    if method != "GET":
+        return _request(token, method, url, body, headers)
     last = None
     for i in range(1, retries + 1):
         try:
@@ -163,7 +164,7 @@ def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.
             if i < retries:
                 time.sleep(gap * i)
             continue
-        if 500 <= st < 600 and i < retries:
+        if 500 <= st < 600 and st != 503 and i < retries:
             last = TransientError(f"http {st}")
             print(f"  [warn] 5xx={st} 重试 {i}/{retries}")
             time.sleep(gap * i)
@@ -176,8 +177,6 @@ def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.
 
 def _interpret_failure(st, r):
     code = r.get("code") if isinstance(r, dict) else None
-    msg = (r.get("message") or r.get("msg") or (r.get("raw") if r else "") or "") \
-        if isinstance(r, dict) else str(r)
     if st == 401 or code in ("401", 401, "40100", 40100):
         return f"401/40100 未绑微信或 token 失效（小程序会静默刷新，本脚本不刷新）", True
     if st == 403:
@@ -192,33 +191,63 @@ def _interpret_failure(st, r):
         return "83400 验证码已过期", False
     if code in ("50300", 50300):
         return "50300 学生认证服务暂不可用", False
-    return f"http={st} code={code} {str(msg)[:120]}", False
+    safe_code = code if type(code) is int else "unknown"
+    return f"http={st} code={safe_code}", False
 
 
 # --------------------------------------------------------------------------
 # 只读盘点
 # --------------------------------------------------------------------------
+def task_state(task):
+    """只对已确认的校园活动任务使用进度。"""
+    if (not isinstance(task, dict) or task.get("locked", False) is not False
+            or task.get("enabled", True) is not True or task.get("in_period", True) is not True):
+        return None
+    state = task.get("status")
+    if not isinstance(state, str) or state.lower() not in ("pending", "in_progress", "completed", "claimed"):
+        return None
+    progress = task.get("progress", 0)
+    target = task.get("target_count", 1)
+    if type(progress) is not int or type(target) is not int or progress < 0 or target <= 0:
+        return None
+    return state.lower()
+
+
 def fetch_school_tasks(token):
     """GET /portal/activity/school/tasks -> (tasks, in_period)。只读。"""
     st, r = request_retry(token, "GET", SCHOOL + "/tasks")
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"school/tasks {msg}")
-    data = (r or {}).get("data") or {}
-    return data.get("tasks") or [], bool(data.get("in_period"))
+    data = r.get("data")
+    if (not isinstance(data, dict) or data.get("in_period") is not True
+            or data.get("enabled", True) is not True):
+        return [], False
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        raise RuntimeError("无法确认校园任务列表")
+    seen = set()
+    for item in tasks:
+        code = item.get("task_code") if isinstance(item, dict) else None
+        if not tc.valid_task_code(code) or code in seen:
+            raise RuntimeError("校园任务列表格式异常")
+        seen.add(code)
+    return tasks, True
 
 
 def fetch_profile(token, which):
     base = FRESHMAN if which == "freshman" else TEACHER
     st, r = request_retry(token, "GET", base + "/profile")
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"{which}/profile {msg}")
-    return (r or {}).get("data") or None
+    data = r.get("data")
+    return data if isinstance(data, dict) else None
 
 
 def list_account(auth, stats):
     """只读盘点单个账号。"""
+    tc.check_account(auth)
     uid8 = (auth.get("uid") or "")[:8] or "?"
     print(f"== {uid8} ({auth.get('nick') or '-'}) ==")
     try:
@@ -226,12 +255,17 @@ def list_account(auth, stats):
     except (AuthError, RuntimeError) as e:
         print(f"[school2026] {uid8} school/tasks 拉取失败: {e}")
         stats["fail"] += 1
-        tasks, in_period = [], False
+        return
 
     print(f"[school2026] {uid8} school/tasks in_period={in_period} tasks={len(tasks)}")
+    if in_period is not True:
+        return
     for t in tasks:
         code = t.get("task_code") or "?"
-        status = t.get("status") or "?"
+        status = task_state(t)
+        if not status:
+            print("  - 任务状态未知，跳过")
+            continue
         prog = t.get("progress") or 0
         target = t.get("target_count") or 1
         kinds = {"single": "单次", "recurring": "每日"}.get(t.get("task_type"), t.get("task_type"))
@@ -270,7 +304,7 @@ def list_account(auth, stats):
 def post_viewed(token, code):
     """POST /tasks/{code}/viewed —— 「接任务」动作（pending -> in_progress）。"""
     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/{code}/viewed")
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"viewed {code} {msg}")
     return st, r
@@ -280,7 +314,7 @@ def post_share_complete(token):
     """POST /tasks/share-complete {channel:"wechat"} —— share_invite 完成判据。"""
     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/share-complete",
                           {"channel": "wechat"})
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"share-complete {msg}")
     return st, r
@@ -289,7 +323,7 @@ def post_share_complete(token):
 def post_claim(token, code):
     """POST /tasks/{code}/claim —— 领奖（completed -> claimed），发抽奖机会。"""
     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/{code}/claim")
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"claim {code} {msg}")
     return st, r
@@ -306,11 +340,18 @@ def fetch_lottery_config(token):
       chance = data.chance = {balance, total_earned, voucher_won, lottery_limit}；
       chance.balance 即抽奖次数余额。"""
     st, r = request_retry(token, "GET", SCHOOL + "/config")
-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+    if st != 200 or not tc.success(r):
         msg, is_auth = _interpret_failure(st, r)
         raise (AuthError if is_auth else RuntimeError)(f"config {msg}")
-    data = (r or {}).get("data") or {}
-    return data, (data.get("chance") or {})
+    data = r.get("data")
+    if (not isinstance(data, dict) or data.get("in_period") is not True
+            or data.get("enabled", True) is not True):
+        return {"in_period": False}, {"balance": 0}
+    chance = data.get("chance")
+    if (not isinstance(chance, dict) or type(chance.get("balance")) is not int
+            or chance["balance"] < 0):
+        raise RuntimeError("无法确认当前可用次数")
+    return data, chance
 
 
 def post_lottery_draw(token, draw_uuid):
@@ -340,8 +381,10 @@ def lottery_prize_text(prize_code, credit_amount):
 # --------------------------------------------------------------------------
 def report_events(auth, events, host=CLOUD_AGENT, extra_headers=None):
     """POST {host}/v2/report，body=[event,...]。返回 (http_status, resp_dict)。"""
+    tc.check_account(auth)
     st, r = request_retry(auth["token"], "POST", host + "/v2/report", events,
                           headers=extra_headers)
+    tc.report_ok(st, r.get("code") if isinstance(r, dict) else None)
     return st, r
 
 
@@ -368,7 +411,7 @@ def fetch_school_expert(token):
             "categories": [SCHOOL_EXPERT_CATEGORY], "expert_type": "agent"}
     try:
         st, r = request_retry(token, "POST", CLOUD_AGENT + "/v2/operation-platform/market/expert/list", body)
-        if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+        if st != 200 or not tc.success(r):
             raise RuntimeError(f"expert/list {r.get('code') if isinstance(r, dict) else r}")
         exps = ((r or {}).get("data", {}) or {}).get("experts") or []
         for e in exps:
@@ -549,6 +592,7 @@ def make_report_events(auth, kind):
 # --------------------------------------------------------------------------
 def run_account(auth, opts, stats):
     """--run：viewed 激活 -> 执行判据（share-complete/report 事件）-> 轮询 -> claim。"""
+    tc.check_account(auth)
     uid8 = (auth.get("uid") or "")[:8] or "?"
     stats["accounts"] += 1
     try:
@@ -557,22 +601,27 @@ def run_account(auth, opts, stats):
         print(f"[school2026] {uid8} run 拉取任务失败: {e}")
         stats["fail"] += 1
         return
-    if not in_period:
+    if in_period is not True:
         print(f"[school2026] {uid8} 活动非进行期（in_period=false），跳过")
         return
 
-    by_code = {t.get("task_code"): t for t in tasks}
 
     def refetch(code):
         try:
-            ts, _ = fetch_school_tasks(auth["token"])
+            ts, active = fetch_school_tasks(auth["token"])
+            if active is not True:
+                return None
             return next((x for x in ts if x.get("task_code") == code), None)
         except (AuthError, RuntimeError):
             return None
 
     for t in tasks:
         code = t.get("task_code") or "?"
-        status = (t.get("status") or "?").lower()
+        status = task_state(t)
+        if not status:
+            print(f"[school2026] {uid8} 任务状态未知，跳过")
+            stats["skip"] += 1
+            continue
         spec = KNOWN_TASKS.get(code, {})
         mode = spec.get("mode", "unknown")
 
@@ -597,7 +646,7 @@ def run_account(auth, opts, stats):
                 except (AuthError, RuntimeError) as e:
                     print(f"[school2026] {uid8} {code}: viewed 激活失败: {e}")
                     stats["fail"] += 1
-                    continue
+                    return
                 print(f"[school2026] {uid8} {code}: viewed 激活 pending->in_progress")
                 time.sleep(opts.gap)
             # 2) 触发完成判据。share 一次即完成；report 按 target-当前进度 循环触发
@@ -624,14 +673,16 @@ def run_account(auth, opts, stats):
                               f"code={r.get('code') if isinstance(r, dict) else r}")
                 except (AuthError, RuntimeError) as e:
                     print(f"[school2026] {uid8} {code}: {mode} 触发 #{ri+1} 失败: {e}")
-                    break
+                    stats["fail"] += 1
+                    return
                 time.sleep(opts.gap)
                 # 每轮回读一次，判断是否已到 target/completed，提早终止
                 t2 = refetch(code)
-                if not t2:
-                    continue
+                after = task_state(t2)
+                if not after:
+                    stats["skip"] += 1
+                    return
                 after_prog = t2.get("progress") or 0
-                after = (t2.get("status") or "?").lower()
                 if after_prog > cur_prog:
                     cur_prog = after_prog
                     progress_changed = True
@@ -639,11 +690,11 @@ def run_account(auth, opts, stats):
                     break
             # 3) 最终回读确认
             t2 = refetch(code)
-            if not t2:
-                print(f"[school2026] {uid8} {code}: 回读任务失败，跳过")
+            after = task_state(t2)
+            if not after:
+                print(f"[school2026] {uid8} {code}: 回读任务失败，停止本轮")
                 stats["fail"] += 1
-                continue
-            after = (t2.get("status") or "?").lower()
+                return
             after_prog = t2.get("progress") or 0
             if after in ("completed", "claimed") or progress_changed:
                 print(f"[school2026] {uid8} {code}: {status}/{t.get('progress')} -> "
@@ -662,6 +713,7 @@ def run_account(auth, opts, stats):
                 except (AuthError, RuntimeError) as e:
                     print(f"[school2026] {uid8} {code}: claim 失败: {e}（可稍后手动补领）")
                     stats["fail"] += 1
+                    return
         else:  # unknown
             print(f"[school2026] {uid8} {code}: {status} -> 未知任务类型（{t.get('title') or ''}），"
                   f"无分类证据，保守跳过")
@@ -681,6 +733,7 @@ def lottery_account(auth, opts, stats, count_account=True):
       余额 0 时再抽返回 HTTP 409 code=40900 "no chance"（安全边界，脚本借此优雅停）。
     dry-run 只打印将执行的调用不发送。结果如实记录（含积分/实物券，不编造）。
     count_account=False：供 --run 任务循环收尾复用（账号数已由 run_account 计入）。"""
+    tc.check_account(auth)
     uid8 = (auth.get("uid") or "")[:8] or "?"
     if count_account:
         stats["accounts"] += 1
@@ -709,7 +762,7 @@ def lottery_account(auth, opts, stats, count_account=True):
         stats["fail"] += 1
         return
 
-    if not cfg.get("in_period"):
+    if cfg.get("in_period") is not True:
         print(f"[school2026] {uid8} 活动非进行期（in_period=false），抽奖跳过")
         return
 
@@ -726,7 +779,6 @@ def lottery_account(auth, opts, stats, count_account=True):
     results = []
     total_credit = 0
     prev_bal = bal
-    stall = 0
     while bal > 0:
         draw_uuid = str(uuid.uuid4())  # 每轮一次性，抽后即弃
         try:
@@ -735,27 +787,30 @@ def lottery_account(auth, opts, stats, count_account=True):
             print(f"[school2026] {uid8} draw 失败: {e}")
             stats["fail"] += 1
             break
-        if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
-            code = (r or {}).get("code") if isinstance(r, dict) else None
-            msg = (r or {}).get("message") if isinstance(r, dict) else r
+        if st != 200 or not tc.success(r):
+            code = r.get("code") if isinstance(r, dict) else None
             if code == 40900:
                 print(f"[school2026] {uid8} draw http={st} code=40900（次数耗尽：no chance），"
                       f"按边界正常结束")
                 bal = 0  # 「no chance」边界，如实结束
                 break
-            print(f"[school2026] {uid8} draw http={st} code={code} msg={msg}（未中奖，停）")
+            print(f"[school2026] {uid8} draw http={st}，未确认结果，停止")
+            stats["fail"] += 1
             break
-        d = (r or {}).get("data") or {}
-        prize_code = d.get("prize_code") or "?"
-        credit = d.get("credit_amount") or 0
-        bal = d.get("chance_balance", bal)  # 服务端回读余额，驱动循环
-        if bal >= prev_bal:   # 余额未降：服务端异常，防死循环
-            stall += 1
-            if stall >= 3:
-                print(f"[school2026] {uid8} draw 余额未递减（服务端异常），提前停")
-                break
-        else:
-            stall = 0
+        d = r.get("data")
+        if (not isinstance(d, dict) or type(d.get("chance_balance")) is not int
+                or d["chance_balance"] < 0 or type(d.get("credit_amount", 0)) is not int
+                or not isinstance(d.get("prize_code"), str)):
+            print(f"[school2026] {uid8} 未能确认抽奖结果，已停止")
+            stats["fail"] += 1
+            break
+        prize_code = d["prize_code"]
+        credit = d.get("credit_amount", 0)
+        bal = d["chance_balance"]
+        if bal >= prev_bal:
+            print(f"[school2026] {uid8} draw 余额未递减，已停止")
+            stats["fail"] += 1
+            break
         prev_bal = bal
         label = lottery_prize_text(prize_code, credit)
         results.append({"prize_code": prize_code, "credit": credit, "label": label})
@@ -788,17 +843,20 @@ def print_notes():
 
 def main():
     ap = argparse.ArgumentParser(description="小程序开学季任务中心：只读盘点 + 事件上报自动化")
-    ap.add_argument("accounts", nargs="*", help="uid 前缀（可多个）或 ALL；--token 时可不传")
+    ap.add_argument("accounts", nargs="*", help="已启用账号文件名、唯一 uid 前缀（可多个）或 ALL")
     ap.add_argument("--list", action="store_true", help="只读盘点（默认行为）")
     ap.add_argument("--run", action="store_true", help="执行上报/领取动作（需 --yes 放行真实写）")
     ap.add_argument("--lottery-only", action="store_true",
                     help="只抽奖不做任务（读余额+抽到空）")
     ap.add_argument("--yes", action="store_true", help="放行写操作（配合 --run/--lottery-only）")
-    ap.add_argument("--token", default=None, help="显式覆盖 token（不同源凭证逃生门）")
-    ap.add_argument("--uid", default="", help="配合 --token 指定 uid（仅日志用）")
+    # 旧命令必须得到明确提示，不能让 argparse 在报错中回显凭证。
+    ap.add_argument("--token", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--uid", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--gap", type=float, default=1.5, help="写动作间隔秒数（默认 1.5，最小 1.0）")
     tc.add_account_spacing_arguments(ap)
     a = ap.parse_args()
+    if a.token is not None or a.uid is not None:
+        ap.error("无法从命令行令牌核验账号归属和任务设置，请使用已启用的账号文件")
     account_spacing = tc.account_spacing_from_args(a, ap)
 
     if a.gap < 1.0:
@@ -815,28 +873,18 @@ def main():
         print(f"mode={mode} {'REAL' if a.yes else ''} gap={a.gap}")
 
     auths = []
-    if a.token:
-        auths.append({"token": a.token, "uid": a.uid or "", "nick": "--token--", "file": "<cli>"})
-    else:
-        prefixes = []
-        if not a.accounts or (len(a.accounts) == 1 and a.accounts[0].upper() == "ALL"):
-            prefixes = [os.path.basename(p)[10:18]
-                        for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
-        else:
-            prefixes = a.accounts
-        seen, prefixes2 = set(), []
-        for p in prefixes:
-            if p not in seen:
-                seen.add(p)
-                prefixes2.append(p)
-        for p in prefixes2:
-            try:
-                auths.append(tc.load_auth(p))
-            except SystemExit as e:
-                print(f"ERR: {e}")
-
-    if not auths:
-        print("ERR: 无可用账号（检查 auths/ 或 --token）")
+    prefixes = a.accounts
+    if not prefixes or (len(prefixes) == 1 and prefixes[0].upper() == "ALL"):
+        prefixes = [os.path.basename(p)
+                    for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
+    for p in dict.fromkeys(prefixes):
+        try:
+            auths.append(tc.load_auth(p))
+        except SystemExit as e:
+            print(f"[skip] {e}")
+            stats["skip"] += 1
+    if not auths and not stats["skip"]:
+        print("ERR: 无可用账号，请检查账号目录")
         sys.exit(1)
 
     for auth in auths:
@@ -848,12 +896,13 @@ def main():
             continue
         account_spacing.wait()
         try:
-            if a.lottery_only:
-                lottery_account(auth, a, stats)
-            elif run_mode:
-                run_account(auth, a, stats)
-            else:
-                list_account(auth, stats)
+            with tc.task_scope(auth):
+                if a.lottery_only:
+                    lottery_account(auth, a, stats)
+                elif run_mode:
+                    run_account(auth, a, stats)
+                else:
+                    list_account(auth, stats)
         except (AuthError, RuntimeError) as e:
             uid8 = (auth.get("uid") or "")[:8] or "?"
             print(f"ERR: [school2026] {uid8} 处理失败: {e}")

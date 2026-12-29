@@ -1,42 +1,20 @@
 package upstream
 
 import (
-	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// Refresh backoff has its own small, bounded retry policy. It must not share
-// model quota parsing or infer a permanent restriction from HTTP 429 alone.
+// 续期限流使用与面板相同的明确等待，向上取整到秒。超出可信范围的
+// 数字头无其他依据时沿用原有六小时保护，不截断有效的一天以内截止时间。
 func refreshRetryAfter(header http.Header, raw []byte) time.Duration {
-	seconds := float64(300)
-	value := strings.TrimSpace(header.Get("Retry-After"))
-	if n, err := strconv.ParseFloat(value, 64); err == nil {
-		seconds = n
-	} else if at, err := http.ParseTime(value); err == nil {
-		seconds = time.Until(at).Seconds()
-	} else {
-		var body struct {
-			RetryAfter float64 `json:"retry_after"`
-			Policy     struct {
-				RetryAfter float64 `json:"retry_after"`
-			} `json:"retry_policy"`
-		}
-		if json.Unmarshal(raw, &body) == nil {
-			if body.RetryAfter != 0 {
-				seconds = body.RetryAfter
-			} else if body.Policy.RetryAfter != 0 {
-				seconds = body.Policy.RetryAfter
-			}
+	wait := retryWait(header, string(raw))
+	if wait <= 0 {
+		value := strings.TrimSpace(header.Get("Retry-After"))
+		if isAllDigits(value) && strings.Trim(value, "0") != "" {
+			return 6 * time.Hour
 		}
 	}
-	if seconds < 300 {
-		seconds = 300
-	}
-	if seconds > 21600 {
-		seconds = 21600
-	}
-	return time.Duration(seconds) * time.Second
+	return max(5*time.Minute, ((wait+time.Second-1)/time.Second)*time.Second)
 }
