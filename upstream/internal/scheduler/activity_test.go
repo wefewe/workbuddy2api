@@ -263,7 +263,7 @@ func TestRunActivityNowSkipsSelfCheckOnReportFail(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 5 连发上报 + 领猫联动
+// 活跃上报和领养相互独立
 // ---------------------------------------------------------------------------
 
 // activityBurstStub 记录 /v2/report 的每条 requestId/conversationId，并模拟领猫路径
@@ -287,7 +287,6 @@ func (s *activityBurstStub) handler() http.Handler {
 			w.Write([]byte(`{"code":0,"msg":"OK"}`))
 		case "/activity/growth/buddy/info":
 			s.infoCalls.Add(1)
-			// 无猫 → 触发领养路径
 			w.Write([]byte(`{"code":0,"data":{"buddy":null}}`))
 		case "/activity/growth/buddy/agreement":
 			s.agreeCalls.Add(1)
@@ -342,9 +341,8 @@ func TestRunActivityNowBurstSharedCIDIndependentRID(t *testing.T) {
 	}
 }
 
-// TestRunActivityNowBurstTriggersAdopt 无猫账号 5 连发上报后立即重试领养：
-// buddy/first 被调用且返回 ok（豁免 adoptTriedToday 当日防抖）。
-func TestRunActivityNowBurstTriggersAdopt(t *testing.T) {
+// 无猫账号的上报也不能代用户确认协议或开通旅行。
+func TestRunActivityNowNeverAdoptsBuddy(t *testing.T) {
 	fastActivity(t)
 	stub := &activityBurstStub{}
 	srv := httptest.NewServer(stub.handler())
@@ -355,21 +353,13 @@ func TestRunActivityNowBurstTriggersAdopt(t *testing.T) {
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 5})
 
-	// 先标记当日已试过领养（模拟旅行 09 点已 skip），验证上报后豁免防抖放行。
-	s.markAdoptTried("u1")
 	s.RunActivityNow()
 
 	if n := len(stub.reportBodies); n != 5 {
 		t.Errorf("report bodies=%d want 5", n)
 	}
-	if n := stub.infoCalls.Load(); n != 1 {
-		t.Errorf("buddy/info calls=%d want 1（上报后查有无猫）", n)
-	}
-	if n := stub.firstCalls.Load(); n != 1 {
-		t.Errorf("buddy/first calls=%d want 1（5 连发补满对话量后应重试领养）", n)
-	}
-	if n := stub.agreeCalls.Load(); n != 1 {
-		t.Errorf("buddy/agreement calls=%d want 1", n)
+	if stub.infoCalls.Load() != 0 || stub.firstCalls.Load() != 0 || stub.agreeCalls.Load() != 0 {
+		t.Error("活跃上报不能查询 Buddy、代签协议或领养")
 	}
 }
 

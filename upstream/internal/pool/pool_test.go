@@ -441,8 +441,8 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 	p.NoteError("u1") // 触发熔断（fails→阈值1→fails=0, retryCount=1, breakerUntil 非零）
 	p.ReenableIfCredits("u1", 500)
 	st, _ := p.Status("u1")
-	if st.Reason != "" || st.Credits != 500 {
-		t.Errorf("signin should clear reason + set credits=500: %+v", st)
+	if st.CoolKind != "breaker" || st.Reason != breakerReason || st.Credits != 500 {
+		t.Errorf("signin should clear the credit hold, expose the breaker and set credits=500: %+v", st)
 	}
 	if st.Until != (time.Time{}) {
 		t.Errorf("signin should clear hard-cooling until: %+v", st.Until)
@@ -847,6 +847,10 @@ func TestCooldownHardDoesNotAdvanceSoftStreak(t *testing.T) {
 		t.Fatalf("hard cooldown must not touch soft_streak, got %d", st.SoftStreak)
 	}
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
+	if st, _ := p.Status("u1"); st.CoolKind != "hard_credit" || st.SoftStreak != 1 {
+		t.Fatalf("late soft limit must not erase the credit hold: %+v", st)
+	}
+	p.ReenableIfCredits("u1", 500)
 	wantCoolSec(t, p, "u1", 600, 3)
 }
 

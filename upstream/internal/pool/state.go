@@ -12,12 +12,26 @@ import (
 )
 
 // Disable 永久禁用（session 死亡 / 账号级授权封禁），需人工重登后手工恢复或文件替换。
-// 经 disableLocked：置 disabled 并清冷却域（until/coolKind/softStreak/modelCooldowns），
-// 熔断器保留（熔断是连续 5xx 信号，与授权/session 正交，见 transition.go）。
-func (p *Pool) Disable(uid, reason string) {
+// 经 disableLocked 设置自动禁用。认证失败和明确的等待时间分别维护，见 transition.go。
+func (p *Pool) Disable(uid, reason string, scope ...ReplyScope) {
+	p.disable(uid, reason, nil, scope)
+}
+
+// DisableFor 只接受本次请求所用凭据的结果。重登后旧会话迟到的失败不作用于新会话。
+func (p *Pool) DisableFor(a *auth.Auth, reason string, guard ...func() bool) {
+	if a != nil && !supersededOnDisk(a, reason) {
+		p.disable(a.UID, reason, a, nil, guard...)
+	}
+}
+
+func (p *Pool) disable(uid, reason string, selected *auth.Auth, scope []ReplyScope, guard ...func() bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.selectedLocked(uid, selected, guard...); scopeMatches(e, scope) {
+		// 同一批并发回复中，保留明确的账号限制和凭据撤销原因。
+		if e.disabled && isReauthReason(reason) && (!isReauthReason(e.reason) || e.reason == "401 token revoked") {
+			return
+		}
 		p.disableLocked(e, reason)
 	}
 }
@@ -29,8 +43,7 @@ func (p *Pool) Disable(uid, reason string) {
 // 计数 +1，达到阈值 → Disable（reason=12153 session dead）并清计数；
 // refresh 成功 / 任意成功 / 手工复活 → ClearSessionDead 清计数。
 // 返回 true 表示本次已达阈值并完成禁用。
-// 即使账号已 disabled，计数仍累计并返回 false 前 N-1 次——但 keepalive 会跳过
-// disabled 号，实际只有「已 disabled 后复活且计数未清」这类场景才会走到这里。
+// 已禁用账号不再累计，避免晚到的普通 401 改写明确的撤销或限制原因。
 func (p *Pool) NoteSessionDead(uid string) bool {
 	return p.NoteAuthFailure(uid, sessionDeadReason)
 }
@@ -44,29 +57,67 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 // 只能靠连续命中来区分「偶发抖动」与「真失效」。共用计数意味着同一账号先撞 2 次
 // 12153 再撞 1 次纯 401 也会被判死，这正是期望行为（凭证状态不会自己好转）。
 func (p *Pool) NoteAuthFailure(uid, reason string) bool {
+	return p.noteAuthFailure(uid, reason, nil)
+}
+
+// NoteAuthFailureFor 失败计数只归属当前凭据。
+func (p *Pool) NoteAuthFailureFor(a *auth.Auth, reason string, guard ...func() bool) bool {
+	return a != nil && !supersededOnDisk(a, reason) && p.noteAuthFailure(a.UID, reason, a, guard...)
+}
+
+func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ...func() bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
+	// 另一进程已完成续期，本地可能在下一次目录扫描前已原地采用它。
+	// 先分隔新旧会话，再复核本次回执，防止旧结果跟着新计数一起入账。
+	var observed auth.SessionObservation
+	if e := p.selectedLocked(uid, selected); e != nil {
+		observed = e.a.ObserveSession()
+		p.observeRefreshLocked(e, observed, time.Now())
+	}
+	e := p.selectedLocked(uid, selected, guard...)
+	if e == nil || e.disabled {
 		return false
+	}
+	if reason == sessionDeadReason && selected != nil && e.expiredAccess != nil &&
+		!e.expiredAccess.renewed && e.expiredAccess.session == generationOf(selected.RefreshSnapshot()) {
+		e.expiredAccess.refused = true
 	}
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
+		e.failedSession = &observed
 		p.dirty.Store(true)
 		return false
 	}
-	e.sessionDeadFails = 0
+	e.resetSessionFailures()
 	p.disableLocked(e, reason)
 	return true
+}
+
+// 清零时一并释放对应的临时代次信息，不能跨账号或登录沿用。
+func (e *entry) resetSessionFailures() {
+	e.sessionDeadFails = 0
+	e.failedSession = nil
 }
 
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
 // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
 func (p *Pool) ClearSessionDead(uid string) {
+	p.clearSessionDead(uid, nil)
+}
+
+// ClearSessionDeadFor 旧任务的成功不应冲掉新会话的失败计数。
+func (p *Pool) ClearSessionDeadFor(a *auth.Auth, guard ...func() bool) {
+	if a != nil {
+		p.clearSessionDead(a.UID, a, guard...)
+	}
+}
+
+func (p *Pool) clearSessionDead(uid string, selected *auth.Auth, guard ...func() bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.sessionDeadFails != 0 {
-		e.sessionDeadFails = 0
+	if e := p.selectedLocked(uid, selected, guard...); e != nil && e.sessionDeadFails != 0 {
+		e.resetSessionFailures()
 		p.dirty.Store(true)
 	}
 }
@@ -87,7 +138,7 @@ func (p *Pool) ReviveDisabled(uid string) bool {
 	}
 	e.disabled = false
 	e.reason = ""
-	e.sessionDeadFails = 0
+	e.resetSessionFailures()
 	p.dirty.Store(true)
 	return true
 }
@@ -109,6 +160,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
 		return true, false
 	}
 	p.setManualDisabledLocked(e, disabled, reason)
+	if disabled && p.dropActiveLocked(uid) {
+		p.drainLocked(e)
+	}
 	return true, true
 }
 
@@ -123,31 +177,111 @@ func (p *Pool) ManualDisabledState(uid string) (disabled bool, reason string, ok
 	return e.manualDisabled, e.manualReason, true
 }
 
-// ReenableIfCredits 签到后解冻：仅当 remain > 0 且账号非禁用时，清冷却域（余额恢复）。
-// 迁移经 transition.reviveCoolingLocked：只清冷却域（until/coolKind/softStreak/
-// modelCooldowns）并更新 credits，不动熔断器（fails/retryCount/breakerUntil）——
-// 签到成功只证明余额恢复与 billing 通道健康，不证明 chat 通道健康，熔断（连续 5xx
-// 信号）不应被签到覆盖。remain==0 或禁用时只更新 credits（不动冷却/禁用）。
+// ReenableIfCredits 签到后更新余额。余额为正且账号可用时清除余额相关等待，
+// 仍有效的服务端限流、模型冷却、熔断和手动停用不受影响。
 func (p *Pool) ReenableIfCredits(uid string, remain int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		if remain > 0 && !e.disabled {
-			p.reviveCoolingLocked(e, remain)
-		} else {
-			e.credits = remain
-		}
-		p.dirty.Store(true)
+		p.applyCreditBalanceLocked(e, remain)
 	}
+}
+
+// TaskCurrent checks the scheduled task's credential and protection state in
+// one snapshot. Manual stops affect dispatch only, not scheduled maintenance.
+func (p *Pool) TaskCurrent(a *auth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.selectedLocked(a.UID, a)
+	return e != nil && a.RealmAllowed() && !e.disabled && !e.refreshRiskActive(time.Now())
+}
+
+// BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
+// 重启后不会有旧进程的在途请求，重建的 entry 也不会与旧查询匹配。
+type BalanceQuery struct {
+	entry                   *entry
+	account                 *auth.Auth
+	scope                   ReplyScope
+	version                 uint64
+	started                 time.Time
+	session                 func() bool
+	detailed                bool
+	firstAt, firstDayAmount int64
+}
+
+func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
+	if a == nil {
+		return BalanceQuery{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.selectedLocked(a.UID, a)
+	if e == nil || !a.RealmAllowed() || e.disabled || e.refreshRiskActive(time.Now()) {
+		return BalanceQuery{}, false
+	}
+	return BalanceQuery{entry: e, account: a, scope: ScopeOf(a), version: e.balanceVersion,
+		started: time.Now(), session: a.AccessUnchanged()}, true
+}
+
+// 调用方持有 p.mu，只有同一会话、计费归属和版本的查询可以确认余额。
+func (p *Pool) balanceTargetLocked(a *auth.Auth, current func() bool, query BalanceQuery) *entry {
+	if a == nil || query.account != a || current == nil || query.session == nil {
+		return nil
+	}
+	e := p.selectedLocked(a.UID, a, current, query.session)
+	if e == nil || e != query.entry || e.balanceVersion != query.version || !query.scope.Matches(a) || !a.RealmAllowed() ||
+		e.disabled || e.refreshRiskActive(time.Now()) {
+		return nil
+	}
+	return e
+}
+
+// NoteUnlimitedFor 企业不限额没有可回填的数值。仅使更早的查询失效，
+// 不改写已有积分和分桶，也不解除独立的余额不足或服务端冷却。
+func (p *Pool) NoteUnlimitedFor(a *auth.Auth, current func() bool, query BalanceQuery) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.balanceTargetLocked(a, current, query)
+	if e == nil || query.scope.enterprise == "" {
+		return false
+	}
+	e.balanceVersion++
+	return true
+}
+
+// ApplyBalanceFor 在同一把锁内复核会话及余额版本，再一起更新余额、分桶和余额保护。
+func (p *Pool) ApplyBalanceFor(a *auth.Auth, remain, expiring int64, current func() bool, query BalanceQuery) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.balanceTargetLocked(a, current, query)
+	if e == nil {
+		return false
+	}
+	p.applyCreditBalanceLocked(e, remain)
+	p.updateExpiryLocked(e, expiring, query)
+	return true
+}
+
+func (p *Pool) applyCreditBalanceLocked(e *entry, remain int64) {
+	e.balanceVersion++
+	if remain > 0 && !e.disabled {
+		p.reviveCoolingLocked(e, remain)
+	} else {
+		e.credits = remain
+	}
+	p.dirty.Store(true)
 }
 
 // NoteError 记录一次错误：喂入唯一的连续失败计数器 fails + 累计错误 errTotal
 // （仅状态展示；原成功率 EMA 已删，此处不再喂）。达到 breakerThreshold 触发熔断
 // （指数退避），连续失败语义整体并入熔断器（不再有独立的 err 冷却）。
-func (p *Pool) NoteError(uid string) {
+func (p *Pool) NoteError(uid string, scope ...ReplyScope) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.byUID[uid]; scopeMatches(e, scope) {
 		e.errTotal++
 		e.lastErr = time.Now()
 		p.recordBreakerFailureLocked(e)
@@ -192,9 +326,23 @@ func (p *Pool) ModelCost(uid, model string) (per1k float64, ok bool) {
 // modelCostTTL 惰性过滤——陈旧价格（时段性优惠）不跨 TTL 复活。
 // 限免结束事件：此前已累计确认为免费（tier 0）且本次 credit>0 时打一条明确日志
 // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
-func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || tokens <= 0 {
+func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int, scope ...ReplyScope) {
+	p.noteModelCost(uid, model, credit, tokens, true, scope...)
+}
+
+// NoteMediaCost 记录图片/视频的每次实扣。媒体可能没有文本 token（或只有少量
+// output_image_tokens），不能套用聊天请求的 2000-token 观测门槛；credit 仍按
+// 上游回执扣减账号余额，并写入同一份 ModelCosts 台账。
+func (p *Pool) NoteMediaCost(uid, model string, credit float64, tokens int, scope ...ReplyScope) {
+	p.noteModelCost(uid, model, credit, tokens, false, scope...)
+}
+
+func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chatSample bool, scope ...ReplyScope) {
+	if uid == "" || model == "" || (chatSample && tokens <= 0) {
 		return
+	}
+	if tokens < 0 {
+		tokens = 0
 	}
 	if credit < 0 {
 		credit = 0 // 防御：上游异常负扣费按 0 处理，不污染累计量
@@ -202,7 +350,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || !scopeMatches(e, scope) {
 		return
 	}
 	// P1-A credits 签到外回写：credit 是本次请求的**消耗量**（上游 usage.credit，
@@ -215,6 +363,8 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	//
 	// 余额扣减与成本观测门槛无关：短请求也是真实消费，必须扣余额；只是不记账。
 	if credit > 0 {
+		e.debitExpiry(credit)
+		e.balanceVersion++
 		d := int64(credit + 0.5) // 四舍五入，与测试口径一致（2.5 → 3）
 		if d > e.credits {
 			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
@@ -227,8 +377,8 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			e.creditsExpiring -= d
 		}
 	}
-	if tokens < modelCostMinTokens {
-		// 观测门槛（issue #491）：短请求只扣余额，不更新成本账本（不创建条目、
+	if chatSample && tokens < modelCostMinTokens {
+		// 观测门槛（issue #491）：短聊天请求只扣余额，不更新成本账本（不创建条目、
 		// 不刷新 LastSeen），否则 max_tokens=5 探测会污染排序。
 		if credit > 0 {
 			p.dirty.Store(true)
@@ -271,16 +421,30 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 // 本模型的冷却截止（这正是"每模型独立"的语义）。模型级冷却只由到期/复活/账号级
 // 冷却（Cooldown/reviveCoolingLocked）清除。
 func (p *Pool) NoteSuccess(uid string) {
+	p.noteSuccess(uid, nil)
+}
+
+// NoteSuccessFor 与 DisableFor 同一代凭据才更新成功数和连续失败计数。
+func (p *Pool) NoteSuccessFor(a *auth.Auth, guard ...func() bool) {
+	if a != nil {
+		p.noteSuccess(a.UID, a, guard...)
+	}
+}
+
+func (p *Pool) noteSuccess(uid string, selected *auth.Auth, guard ...func() bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.selectedLocked(uid, selected, guard...); e != nil {
+		if e.expiredAccess != nil && e.expiredAccess.renewed && selected != nil {
+			e.expiredAccess = nil
+		}
 		e.successCount++
 		e.lastSuccess = time.Now()
 		e.fails = 0
 		e.retryCount = 0
 		e.breakerUntil = time.Time{}
 		e.softStreak = 0
-		e.sessionDeadFails = 0
+		e.resetSessionFailures()
 		e.consecutiveFails = 0
 		e.degradeUntil = time.Time{}
 		p.dirty.Store(true)
@@ -335,10 +499,10 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
 	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue
 		}
-		if !health(e, now) {
+		if !p.permitsLocked(e) || !health(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -356,14 +520,30 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	return p.pickByUIDForModel(uid, model, "", false)
+}
+
+// PickStickyForRealm validates the request's realm before updating a binding.
+// Only a real request for an existing member may refill vacant seats.
+func (p *Pool) PickStickyForRealm(uid, model, realm string) *auth.Auth {
+	return p.pickByUIDForModel(uid, model, realm, true)
+}
+
+func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
 		return nil
 	}
+	if sticky {
+		realm = p.singleRealmLocked(realm)
+		if realm != "" && e.a.NativeRealm() != realm {
+			return nil
+		}
+	}
 	now := time.Now()
-	if !e.healthyForModel(now, model) {
+	if (p.fixedAccountsLocked() && !p.boundLocked(e)) || !e.healthyForModel(now, model) {
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -371,8 +551,20 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	}
 	// 保底积分（issue #364）：粘性号跌破阈值时也要让位，否则「一直用同一个号」
 	// 会把保底直接吃穿。返回 nil 后 handler 会解绑并重新选号。
-	if !p.creditFloorOKLocked(e) {
+	if !p.singleAccount && !p.creditFloorOKLocked(e) {
 		return nil
+	}
+	if sticky && p.canGrowLocked(e.a.NativeRealm(), now) {
+		// The bound account already passed the credit floor, so lower-balance
+		// candidates would also be excluded by the ordinary picker.
+		var candidates []*entry
+		for _, other := range p.byUID {
+			if other.a.NativeRealm() == e.a.NativeRealm() && other.healthyForModel(now, model) &&
+				!p.inFlightFull(other) && p.creditFloorOKLocked(other) {
+				candidates = append(candidates, other)
+			}
+		}
+		p.growActiveLocked(e, candidates)
 	}
 	e.lastUsed = now
 	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
@@ -392,7 +584,7 @@ func (p *Pool) CountsDetailed() (total, healthy, cooling, disabled, inFlightFull
 	return p.countsDetailedForRealm("")
 }
 
-// CountsDetailedForRealm 同 CountsDetailed，但仅统计 Realm()==realm 的账号；
+// CountsDetailedForRealm 同 CountsDetailed，但仅统计 NativeRealm()==realm 的账号；
 // realm=="" 退化为全池（现状语义，走同一遍历 helper 避免重复代码）。
 // 双 realm 共存时供 /status 按域分组暴露 CN/global 各自可用性。
 func (p *Pool) CountsDetailedForRealm(realm string) (total, healthy, cooling, disabled, inFlightFull int) {
@@ -405,15 +597,13 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 	defer p.mu.RUnlock()
 	now := time.Now()
 	for _, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue
 		}
 		total++
 		switch {
-		// 手动停用与自动禁用同归 disabled 计数：对「多少号不参与选号」这个运维
-		// 问题二者等价，分开会让 total/healthy/cooling/disabled 不闭合。
-		// 具体是哪一种看 /status 账号级的 manual_disabled/disabled 两位。
-		case e.disabled || e.manualDisabled:
+		// 按原生版本分组。版本开关只影响当前可调度性，不改变或持久化账号停用状态。
+		case e.disabled || e.manualDisabled || !e.a.RealmAllowed():
 			disabled++
 		case !e.healthy(now):
 			cooling++
@@ -431,43 +621,33 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 // 与 CountsDetailed 的 healthy 口径不同：healthy 只看 disabled/until/breakerUntil（状态机权威判定），
 // 不看 inFlight；ServableNow 额外叠加在途维度，与 chat 的真实可达性（Pick 会跳过 inFlightFull 账号）对齐。
 // 专供 /healthz 用，避免"全账号 healthy 但都占满"时探活误报 200 而 chat 返回 503 的口径裂缝。
-//
-// 模型级豁免（issue #31 的探活侧补齐）：6004 模型级软冷却中的账号（modelExempt 形态）
-// 对触发模型不可用、对其他模型仍可选，探活与 chat 必须同口径，否则"全号被某模型限流
-// 但换模型可用"时 chat 实际 200 而 /healthz 误报 503。chat 侧按请求模型细粒度判定
-// （healthyForModel：全账号健康且该模型不在独立冷却内才放行，模型豁免作用于选号），
-// 探活侧没有请求模型上下文，取「存在豁免形态」的存在性语义——豁免账号（未禁用、
-// 未熔断、存在模型级冷却条目）至少还剩触发模型之外的模型可用，ServableNow 计入。
-// 注意与 chat 判定在"账号级 until 冷却 + 模型豁免并存"时并不完全重合：modelExempt
-// 不检查 until，而 healthyForModel 会先判 until 再查模型冷却；该混合形态现实中不可达
-// （plain Cooldown 会清空 modelCooldowns，6004 不写 until），此处仅为探活存在性语义，
-// 不构成 chat 选号路径。
+// 模型级冷却不影响 healthy，但不能抵消同时生效的账号级冷却。
 func (p *Pool) ServableNow() bool {
 	return p.servableLocked("")
 }
 
 // ServableForRealm 报告某 realm 是否可服务：存在至少一个该 realm 的 healthy 且未占满在途名额的账号。
-// 与 ServableNow 同口径（healthy 或模型豁免、排除 inFlightFull），仅叠加 Realm()==realm 谓词。
+// 与 ServableNow 同口径，仅叠加 NativeRealm()==realm 谓词。
 // realm=="" 退化为 ServableNow（现状语义）。供 /healthz 按 realm 暴露 CN/global 各自可达性。
 func (p *Pool) ServableForRealm(realm string) bool {
 	return p.servableLocked(realm)
 }
 
 // servableLocked 是 ServableNow / ServableForRealm 共用的遍历实现：
-// 存在至少一个（realm 匹配、未占满在途名额、healthy 或模型豁免形态）的账号即 true。
+// 存在至少一个版本匹配、未占满在途名额且健康的可选账号即 true。
 // realm=="" 不加 realm 谓词（全池）。调用方必须不持锁。
 func (p *Pool) servableLocked(realm string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
 	for _, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue
 		}
 		if p.inFlightFull(e) {
 			continue
 		}
-		if e.healthy(now) || e.modelExempt() {
+		if p.permitsLocked(e) && e.healthy(now) {
 			return true
 		}
 	}
@@ -490,13 +670,18 @@ func (p *Pool) List() []Status {
 	return out
 }
 func (p *Pool) statusOf(uid string, e *entry) Status {
+	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
+	timing := e.observeSession(e.a)
 	now := time.Now()
+	failures, _ := e.failuresAfterRefresh(timing, now)
 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
 	// 清理 cooledReasonLocked 同口径）。disabled 账号的 reason 是禁用原因，保留。
-	_, reason := cooledReasonLocked(e, now)
+	kind, reason := cooledReasonLocked(e, now)
+	until := e.coolingUntil()
 	st := Status{
-		RefreshRisk: e.refreshRiskStatus(now),
-		UID:         uid,
+		RefreshRisk:        e.refreshRiskStatus(now),
+		RefreshSucceededAt: timing.SucceededAt,
+		UID:                uid,
 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
 		// 每模型一行（modelCooldowns 内未到期的条目），多模型同时限流全部展示。
 		// 到期判据 = 该模型的独立冷却 until 未过；条件满足才输出，随到期自然消失，
@@ -504,15 +689,18 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		RateLimitedModels: p.rateLimitedModelsLocked(e, now),
 		// 成本台账（P1-anti-monopoly）：每模型一行（modelCost 内 TTL 未过期的
 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
-		ModelCosts: p.modelCostsStatusLocked(e, now),
-		Realm:      e.a.Realm(),
-		Nickname:   e.a.Nickname,
-		Credits:    e.credits,
+		ModelCosts:       p.modelCostsStatusLocked(e, now),
+		Realm:            e.a.NativeRealm(),
+		RealmUnavailable: !e.a.RealmAllowed(),
+		Nickname:         e.a.Nickname,
+		Credits:          e.credits,
+		CreditReserve:    e.a.CreditReserve,
 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
-		Cooling:          now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil) || e.refreshRiskActive(now),
+		Cooling:          now.Before(until) || e.refreshRiskActive(now),
 		Reason:           reason,
 		Disabled:         e.disabled,
+		AuthFailures:     failures,
 		ManualDisabled:   e.manualDisabled,
 		SuccessCount:     e.successCount,
 		ErrTotal:         e.errTotal,
@@ -520,7 +708,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		LastErrTime:      e.lastErr,
 		ConsecutiveFails: e.consecutiveFails,
 		DegradeUntil:     e.degradeUntil,
-		Until:            e.until,
+		Until:            e.accountUntil(),
 		SoftStreak:       e.softStreak,
 		InFlight:         int(e.inFlight.Load()),
 		BreakerFails:     e.fails,
@@ -540,34 +728,28 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 取 until / breakerUntil / degradeUntil 中更远的截止（发现 5——熔断冷却的号
 		// 原实现只算 until，显示"冷却中却 0 秒恢复"；BreakerUntil 虽单独透出，两口径
 		// 不一致误导排查）。全部过期不会进入本分支（Cooling=false）。
-		remain := time.Until(e.until)
-		if b := time.Until(e.breakerUntil); b > remain {
-			remain = b
+		if remain := until.Sub(now); remain > 0 && !e.disabled && !e.manualDisabled &&
+			(e.refreshRisk == nil || !e.refreshRisk.NeedsReview) {
+			st.CoolRemaining = int64((remain-1)/time.Second) + 1
 		}
-		if d := time.Until(e.degradeUntil); d > remain {
-			remain = d
-		}
-		st.CoolRemaining = int64(remain.Seconds() + 0.999)
-		if st.CoolRemaining < 0 {
-			st.CoolRemaining = 0
-		}
-		st.CoolKind = e.coolKind.String()
-		// 纯降权形态（无生效的 until/熔断）时 reason 取连败文案：降权由 NoteFailures
-		// 触发，不写 until/reason（coolKind 也不是它写的），运维在 /status 需要看到
-		// "为什么非健康"。有生效冷却时以冷却 reason 为准（冷却通常语义更具体）。
-		if st.Reason == "" && now.Before(e.degradeUntil) {
-			st.Reason = degradeReason
-			st.CoolKind = "degrade"
+		// CoolHard 是枚举零值。只有账号级冷却仍生效时才能读取 kind，
+		// 否则纯熔断和连败降权都会被误报为余额不足。禁用原因独立保留。
+		if !e.disabled {
+			switch {
+			case now.Before(st.Until):
+				st.CoolKind = kind.String()
+			case now.Before(e.breakerUntil) && !e.degradeUntil.After(e.breakerUntil):
+				st.CoolKind, st.Reason = "breaker", breakerReason
+			case now.Before(e.degradeUntil):
+				st.CoolKind, st.Reason = "degrade", degradeReason
+			}
 		}
 	}
-	if e.refreshRiskActive(now) {
+	if !e.disabled && e.refreshRiskActive(now) {
 		st.CoolKind = "refresh_risk"
 		st.Reason = "token refresh HTTP 429; bounded account backoff"
 		if e.refreshRisk.NeedsReview {
 			st.Reason = "token refresh repeated HTTP 429; manual review required"
-		}
-		if remaining := e.refreshRisk.Until - now.Unix(); remaining > st.CoolRemaining {
-			st.CoolRemaining = remaining
 		}
 	}
 	return st
@@ -591,9 +773,13 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
 	for _, m := range models {
 		mc := e.modelCooldowns[m]
 		if mc.active(now) {
+			until := mc.effectiveUntil(now)
+			if p.fixedAccountsLocked() {
+				until = mc.deadline()
+			}
 			row := RateLimitedModel{
 				Model:  m,
-				Until:  mc.effectiveUntil(now),
+				Until:  until,
 				Reason: mc.Reason,
 			}
 			// 上游「将在 … 重置」的原始墙钟：无论是否被 soft_rate_max 截断都透出——

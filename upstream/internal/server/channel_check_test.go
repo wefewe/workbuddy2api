@@ -13,12 +13,7 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
-// 渠道校验的处置：**换路径兜底 + 绝不禁用**（2026-10-17 用户报告）。
-//
-// 现场：上游对 /v2/chat/completions 新增渠道强校验，被校验到的号在面板上显示
-// 「已禁用（需重新登录）」—— 用户以为凭证坏了去重扫，扫完还是被禁。实际是凭封套里
-// 那句历史遗留的 `request illegal` 落进了「账号被封 → 硬禁用」，而账号本身是好的。
-// 官方客户端走的 /console 端点并未加强校验（报告方实测：换过去就通了）。
+// 渠道拒绝直接返回原始分类，不换接口，也不当作账号失效。
 
 // channelCheckBody 一次渠道校验的封套。业务码拼接构造，避免手抄整串出错。
 func channelCheckBody() string {
@@ -40,7 +35,7 @@ func sseResponse(status int, body string) *http.Response {
 	}
 }
 
-func TestChatFallsBackToConsoleOnChannelCheck(t *testing.T) {
+func TestChatChannelCheckStopsAtPrimaryPath(t *testing.T) {
 	var paths []string
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -59,28 +54,15 @@ func TestChatFallsBackToConsoleOnChannelCheck(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("应经 /console 兜底成功，got code=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "channel_check_rejected") || len(paths) != 1 || paths[0] != "/v2/chat/completions" {
+		t.Fatalf("unexpected retry: status=%d paths=%v", rec.Code, paths)
 	}
-	var sawV2, sawConsole bool
-	for _, p := range paths {
-		sawV2 = sawV2 || strings.Contains(p, "/v2/chat/completions")
-		sawConsole = sawConsole || strings.Contains(p, "/console/chat/completions")
-	}
-	if !sawV2 || !sawConsole {
-		t.Fatalf("应先在 /v2 被拒再换 /console，实际路径=%v", paths)
-	}
-	st, _ := p.Status("u1")
-	if st.Disabled {
-		t.Error("换路径已经成功，账号不该被禁用")
-	}
-	if st.Cooling {
-		t.Error("换路径已经成功，账号不该被冷却")
+	if st, _ := p.Status("u1"); st.Disabled || st.Cooling {
+		t.Fatal("channel rejection should not impair account availability")
 	}
 }
 
 func TestChatChannelCheckNeverDisables(t *testing.T) {
-	// 两条路径都被拒时透传本次请求错误，不冷却或禁用整个账号。
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return sseResponse(400, channelCheckBody()), nil
@@ -103,11 +85,7 @@ func TestChatChannelCheckNeverDisables(t *testing.T) {
 	}
 }
 
-// issue #245：回退到 /console 拿到的 11102 不得写 (账号,模型) 负缓存。
-//
-// 现场：15 个号跑几小时后全部软冷却、所有请求 503。原因是回退路径的 11102 被当成
-// 「该账号缺这个模型」，写了 6 小时模型级冷却，逐个账号轮过去就把整池打穿。
-func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
+func TestChannelRejectionDoesNotBlockModel(t *testing.T) {
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if strings.Contains(r.URL.Path, "/console/chat/completions") {
@@ -124,8 +102,8 @@ func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code == 200 {
-		t.Fatalf("上游两条路径都失败，不该返回 200：%s", rec.Body.String())
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "11128") {
+		t.Fatalf("missing original rejection: %s", rec.Body)
 	}
 
 	st, _ := p.Status("u1")
@@ -140,11 +118,7 @@ func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
 	}
 }
 
-// 11128 按 system 内容判定：合法系统提示词不该把账号拖下水。
-//
-// 同一请求体先被渠道校验拦下（/v2 与 /console 都拒），handler 把 system 文本
-// 搬进首条 user 后重试成功；账号不冷却、不禁用。
-func TestChatChannelCheckMovesSystemIntoUserAndRetries(t *testing.T) {
+func TestChatChannelCheckKeepsSystemMessageAndStops(t *testing.T) {
 	var bodies []string
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -166,18 +140,8 @@ func TestChatChannelCheckMovesSystemIntoUserAndRetries(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[`+
 			`{"role":"system","content":"PERSONA-SAFE"},`+
 			`{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("system 文本搬进 user 后应成功，got code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if len(bodies) < 2 {
-		t.Fatalf("应至少重试一次，实际上游请求 %d 次", len(bodies))
-	}
-	last := bodies[len(bodies)-1]
-	if systemHasPersona([]byte(last)) {
-		t.Fatalf("重试请求仍是原始 system，未搬迁: %s", last)
-	}
-	if !strings.Contains(last, "PERSONA-SAFE") {
-		t.Fatalf("重试请求丢了 system 文本: %s", last)
+	if rec.Code != 400 || len(bodies) != 1 || !systemHasPersona([]byte(bodies[0])) {
+		t.Fatalf("channel rejection must preserve system message and stop: code=%d requests=%d", rec.Code, len(bodies))
 	}
 	st, _ := p.Status("u1")
 	if st.Cooling || st.Disabled {

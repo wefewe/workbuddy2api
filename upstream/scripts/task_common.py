@@ -5,25 +5,31 @@
 请求，供 task_*.py 复用。全部默认 dry-run（写动作由调用脚本显式 --yes 放行）。
 
 端点权威来源（Go 代码实测 + 本次实测确认）：
-  - chat 域（copilot.tencent.com）：growth / tasks / buddy / streak / chat/completions
+  - chat 域（copilot.tencent.com）：growth / tasks / streak / chat/completions
   - billing 域（www.codebuddy.cn）：/v2/report
   - accept : POST /v2/activity/growth/tasks/accept  {"task_codes":[code]}
-  - claim  : POST /activity/growth/tasks/{task_code}/claim  （路径含 code、无 body；
-     chat 域 400 时降级 web 域 www.workbuddy.cn 同路径 + x-client-platform: web）
-  - 领养   : POST /activity/growth/buddy/agreement + /buddy/first（幂等，+300c+8e）
+  - claim  : POST /activity/growth/tasks/{task_code}/claim（请求失败不换域重发）
+  - Buddy 协议确认和领养仅由本人在官方服务中操作。
 """
 import json, os, time, glob, urllib.request, urllib.error
 import random
+import re
+import urllib.parse
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
+
+WB_ACTIVITY_API = 2
 
 
 def _resolve_auths_dir() -> str:
-    """解析 auths 凭证目录：WB2A_AUTHS > 仓库根 auths/ > /root/workbuddy2api/auths 兜底。
+    """解析 auths 凭证目录：WB2A_AUTHS > WB2A_AUTH_DIR > 仓库根 auths/ > /root/workbuddy2api/auths。
 
     env 显式覆盖最优先；本地仓库 auths/ 按 __file__ 自定位（脚本位于 scripts/ 下，
     仓库根为其上两级），非 Linux 部署（auth 不在 /root/workbuddy2api）自动回落
     本地 auths/；兜底保持 Linux 服务器行为不变。
     """
-    env = os.environ.get("WB2A_AUTHS")
+    env = os.environ.get("WB2A_AUTHS") or os.environ.get("WB2A_AUTH_DIR")
     if env:
         return env
     local = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "auths")
@@ -33,15 +39,13 @@ def _resolve_auths_dir() -> str:
 
 
 AUTHS = _resolve_auths_dir()
-CHAT_BASE = "https://copilot.tencent.com"   # growth / tasks / buddy / streak / chat
+CHAT_BASE = "https://copilot.tencent.com"   # growth / tasks / streak / chat
 BILL_BASE = "https://www.codebuddy.cn"      # report / billing
 
 # growth 域常量（travel.go / report.go 与本次实测对齐）
 PATH_LIST_TASKS     = "/v2/activity/growth/tasks"
 PATH_ACCEPT_TASKS   = "/v2/activity/growth/tasks/accept"
 PATH_CLAIM_REWARD   = "/activity/growth/tasks"   # + "/{code}/claim"（M15 chat 域实测口径）
-PATH_BUDDY_FIRST    = "/activity/growth/buddy/first"
-PATH_BUDDY_AGREEMENT = "/activity/growth/buddy/agreement"
 PATH_STREAK         = "/activity/growth/streak"
 PATH_REPORT         = "/v2/report"
 PATH_CHAT           = "/v2/chat/completions"
@@ -52,42 +56,173 @@ CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 def load_auth(uid_or_file: str) -> dict:
     """从 auths/ 加载账号凭证，uid_or_file 为 uid 前缀或 auths 文件名。
 
-    返回 {token, uid, domain, nick, file, realm} 六元组。
-    realm 读取兼容嵌套形（`auth.realm`，login.sh --realm=global 落盘形态）与
-    扁平形（顶层 `realm`）；两种都缺省 → "cn"（老 CN 凭证零回归）。
+    仅允许唯一匹配的启用文件。任务开始后在发请求前重读，防止排队期间
+    账号被停用、换号或重新登录后继续使用旧的凭证。
     """
     if os.path.sep in uid_or_file or uid_or_file.endswith(".json"):
-        p = uid_or_file
-        if not os.path.isabs(p):
-            p = os.path.join(AUTHS, p)
+        p = os.path.abspath(os.path.join(AUTHS, uid_or_file))
+        if (os.path.dirname(p) != os.path.abspath(AUTHS)
+                or not os.path.basename(p).startswith("workbuddy")):
+            raise SystemExit("请使用账号目录中已启用的账号文件")
     else:
-        pre = uid_or_file
-        hits = glob.glob(os.path.join(AUTHS, f"workbuddy-{pre}*.json"))
-        if not hits:
-            raise SystemExit(f"no auth for {pre}")
+        hits = glob.glob(os.path.join(glob.escape(AUTHS),
+                                      f"workbuddy-{glob.escape(uid_or_file)}*.json"))
+        if len(hits) != 1:
+            raise SystemExit("账号不存在或匹配到多个文件，请指定完整的账号文件名")
         p = hits[0]
-    # encoding="utf-8" 必须显式指定：Windows 上 open() 默认用 locale 代码页
-    # （中文系统为 GBK），而 auth 文件是 UTF-8 写入的，非 ASCII 昵称会触发
-    # UnicodeDecodeError，使所有脚本类任务（school/cat/trial 等）直接中断。
-    d = json.load(open(p, encoding="utf-8"))
-    a, acc = d["auth"], d["account"]
-    realm = a.get("realm") or d.get("realm") or ""
-    return {"token": a["accessToken"], "domain": a.get("domain") or "",
-            "uid": acc["uid"], "nick": acc.get("nickname", ""),
-            "file": os.path.basename(p), "realm": realm}
+    try:
+        if (not p.endswith(".json") or os.path.islink(p) or not os.path.isfile(p)
+                or os.path.lexists(p + ".disabled")):
+            raise ValueError()
+        with open(p, encoding="utf-8") as source:
+            d = json.load(source)
+        a, acc = d["auth"], d["account"]
+        token, uid = a["accessToken"], acc["uid"]
+        if not all(isinstance(value, str) and value.strip() for value in (token, uid)):
+            raise ValueError()
+        if d.get("skip_tasks", False) is not False:
+            raise SystemExit("该账号已关闭成长任务，已跳过。可在面板重新开启后手动执行")
+        proxy = str(d.get("proxy") or "").strip()
+        if proxy != "__direct__" and (proxy or os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "1"):
+            raise SystemExit("任务脚本暂不支持已配置的代理线路，已暂停，未改用直连")
+        expiry = a.get("expiresAt")
+        if type(expiry) is int and expiry >= 10**12:
+            expiry //= 1000
+        if expiry is not None and (type(expiry) is not int or not 0 <= expiry <= 253402300799
+                                   or 0 < expiry <= time.time()):
+            raise SystemExit("无法确认访问令牌有效，请先在面板检查登录状态")
+        # 遇到冲突，以更严格的非国内版标识为准，不能把国际版凭证发送到国内。
+        if auth_is_global(d) or auth_is_global(a):
+            raise SystemExit("国际版或版本未知，不适用国内成长任务")
+        return {"token": token, "domain": a.get("domain") or "",
+                "uid": uid, "nick": acc.get("nickname", ""),
+                "file": os.path.basename(p), "realm": a.get("realm") or d.get("realm") or "",
+                "_source": os.path.abspath(p), "_direct": proxy == "__direct__"}
+    except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+        raise SystemExit("账号文件不可用或已停用，已跳过") from exc
 
 
 def auth_is_global(auth: dict) -> bool:
-    """判定账号是否属于 global realm：realm==global 或 domain 后缀 .workbuddy.ai。
-
-    与 Go auth.Realm() 的判定口径一致（显式 realm 优先于 domain 回落）。
-    供 CN-only 任务脚本跳过 global 账号、明确提示，避免把 global token 打向
-    copilot.tencent.com/codebuddy.cn（全球版无任务中心，打 CN 端点属错误行为）。
-    """
-    if (auth.get("realm") or "").strip().lower() == "global":
+    """国际版或无法确认版本时禁止调用国内任务接口。"""
+    if str(auth.get("realm") or "").strip().lower() not in ("", "cn"):
         return True
-    d = (auth.get("domain") or "").strip().lower()
-    return d == "workbuddy.ai" or d.endswith(".workbuddy.ai")
+    domain = str(auth.get("domain") or "").strip()
+    if not domain:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(domain if "://" in domain else "//" + domain)
+        host = (parts.hostname or "").lower().rstrip(".")
+        return not host or host == "workbuddy.ai" or host.endswith(".workbuddy.ai")
+    except ValueError:
+        return True
+
+
+class TaskStopped(RuntimeError):
+    """账号或服务端状态发生变化，当前账号不再出站。"""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@lru_cache(maxsize=2)
+def _task_opener(direct):
+    if direct:
+        return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(_NoRedirect())
+
+
+_active = ContextVar("task_account", default=None)
+
+
+@contextmanager
+def task_scope(auth):
+    handle = _active.set(auth)
+    try:
+        yield
+    finally:
+        _active.reset(handle)
+
+
+def check_account(auth):
+    if not auth:
+        return
+    if auth.get("_task_stopped") or auth.get("skip_tasks") or auth_is_global(auth):
+        raise TaskStopped("当前账号不可执行国内成长任务")
+    if not auth.get("_direct") and os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "1":
+        raise TaskStopped("任务脚本暂不支持已配置的代理线路，已暂停，未改用直连")
+    if auth.get("_source"):
+        try:
+            current = load_auth(auth["_source"])
+        except SystemExit as exc:
+            raise TaskStopped("账号已停用或不可用，请在面板确认") from exc
+        keys = ("uid", "token", "realm", "domain", "_direct")
+        if any(auth.get(key) != current.get(key) for key in keys):
+            raise TaskStopped("账号已变更，请重新读取后再试")
+
+
+def success(result):
+    return isinstance(result, dict) and type(result.get("code")) is int and result["code"] == 0
+
+
+def stop_on_rejection(status, result, auth=None):
+    account = auth or _active.get()
+    values = [result]
+    if isinstance(result, dict):
+        values.extend(result.get(k) for k in ("data", "error", "extError"))
+    codes = {str(value.get("code")).lower() for value in values if isinstance(value, dict)}
+    revoked = any(isinstance(value, dict) and value.get("externalRevocation") is True
+                  for value in values)
+    denied = {"401", "403", "429", "40100", "11140", "12153", "invalid_grant", "session_dead",
+              "token_revoked", "token_expired", "expired_token", "invalid_token", "auth_rejected",
+              "unauthorized", "account_restricted", "soft_rate", "rate_limited"}
+    if status in (401, 403, 429, 503) or 300 <= status < 400 or revoked or codes & denied:
+        if account:
+            account["_task_stopped"] = True
+        raise TaskStopped("服务端拒绝、限流或重定向，已停止本账号的任务")
+
+
+def accepted(result, code):
+    """只有与本次请求对应的唯一成功回执才算接取。"""
+    if not success(result) or not isinstance(result.get("data"), dict):
+        return False
+    results = result["data"].get("results")
+    return (isinstance(results, list) and len(results) == 1 and isinstance(results[0], dict)
+            and results[0].get("task_code", code) == code and results[0].get("status") == "accepted")
+
+
+def report_ok(status, code):
+    if status != 200 or type(code) is not int or code != 0:
+        account = _active.get()
+        if account:
+            account["_task_stopped"] = True
+        raise TaskStopped("活动操作未确认成功，已停止本账号的任务")
+
+
+def open_task_request(req, timeout, auth=None):
+    """仅向任务的 HTTPS 服务发送凭证，不跟随任何重定向。"""
+    account = _active.get() or auth
+    check_account(account)
+    if req.get_header("Authorization") is None:
+        allowed = {"acc-1258344699.cos.accelerate.myqcloud.com", "static.workbuddy.cn"}
+    else:
+        allowed = {"copilot.tencent.com", "www.codebuddy.cn", "www.workbuddy.cn", "open.workbuddy.cn"}
+        if account and req.get_header("Authorization") != "Bearer " + account["token"]:
+            raise TaskStopped("任务账号已变更")
+    if req.type != "https" or req.host not in allowed:
+        raise TaskStopped("任务请求地址不受支持")
+    # 面板显式关闭代理时，不能被系统环境或注册表中的代理覆盖。
+    direct = bool(account and account.get("_direct")) or os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "0"
+    try:
+        return _task_opener(direct).open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        try:
+            stop_on_rejection(exc.code, {}, account)
+        except TaskStopped:
+            exc.close()
+            raise
+        raise
 
 
 def chat_base(auth: dict) -> str:
@@ -99,6 +234,8 @@ def billing_base(auth: dict) -> str:
 
 
 def _headers(auth: dict) -> dict:
+    if auth is not _active.get():
+        check_account(auth)
     hdr = {"Authorization": "Bearer " + auth["token"],
            "Accept": "application/json",
            "Content-Type": "application/json",
@@ -113,23 +250,31 @@ def _headers(auth: dict) -> dict:
 
 
 def _request(auth, method, base, path, body=None, headers=None, timeout=30):
-    url = path if path.startswith("http") else base + path
+    if not path.startswith("/") or path.startswith("//"):
+        raise TaskStopped("任务路径无效")
+    url = base + path
     hdr = _headers(auth)
     if headers:
         hdr.update(headers)
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=hdr, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+        with open_task_request(req, timeout=timeout, auth=auth) as r:
+            status = r.status
+            result = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        t = e.read().decode("utf-8", "replace")
+        status = e.code
         try:
-            return e.code, json.loads(t)
-        except Exception:
-            return e.code, {"raw": t[:300]}
+            with e:
+                result = json.loads(e.read().decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            result = {}
+    except TaskStopped:
+        raise
     except Exception as e:
-        return -1, {"err": repr(e)}
+        return -1, {"err": type(e).__name__}
+    stop_on_rejection(status, result, auth)
+    return status, result
 
 
 def do_get(auth, base, path, headers=None) -> tuple:
@@ -139,15 +284,32 @@ def do_get(auth, base, path, headers=None) -> tuple:
 
 def do_post(auth, base, path, body, headers=None) -> tuple:
     """POST 写请求，返回 (status, dict)。body 为 dict。"""
-    return _request(auth, "POST", base, path, body, headers)
+    status, result = _request(auth, "POST", base, path, body, headers)
+    if path == PATH_REPORT:
+        report_ok(status, result.get("code") if isinstance(result, dict) else None)
+    return status, result
 
 
-def list_tasks(auth) -> list:
-    """GET /v2/activity/growth/tasks 全量任务列表（元素为原始 dict）。"""
-    st, d = do_get(auth, chat_base(auth), PATH_LIST_TASKS)
-    if st != 200:
-        raise RuntimeError(f"list_tasks http={st}")
-    tasks = (d.get("data", {}) or {}).get("tasks") or []
+def valid_task_code(code):
+    return (isinstance(code, str) and ".." not in code
+            and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", code) is not None)
+
+
+def list_tasks(auth, headers=None) -> list:
+    """只接受有效的任务列表。错误信封中可能仍有旧的 data，不能据此写入。"""
+    st, d = do_get(auth, chat_base(auth), PATH_LIST_TASKS, headers=headers)
+    data = d.get("data") if isinstance(d, dict) else None
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if (st != 200 or not isinstance(tasks, list) or not success(d)
+            or data.get("in_period", True) is not True
+            or data.get("enabled", True) is not True):
+        raise RuntimeError(f"无法确认成长任务状态，http={st}")
+    seen = set()
+    for task in tasks:
+        code = task.get("task_code") if isinstance(task, dict) else None
+        if not valid_task_code(code) or code in seen:
+            raise RuntimeError("任务列表格式无效")
+        seen.add(code)
     return tasks
 
 
@@ -161,6 +323,10 @@ def task_status(auth, task_code) -> dict | None:
 
 def accept_tasks(auth, task_codes) -> tuple:
     """POST accept 任务（not_accepted → accepted）。返回 (status, resp)。"""
+    if any(not valid_task_code(code) for code in task_codes):
+        raise TaskStopped("任务编码无效")
+    if "first_buddy" in task_codes:
+        raise TaskStopped("请本人在官方服务中确认协议并领养 Buddy")
     return do_post(auth, chat_base(auth), PATH_ACCEPT_TASKS,
                    {"task_codes": task_codes})
 
@@ -173,42 +339,14 @@ def get_streak(auth) -> int:
     return (d.get("data", {}).get("streak", {}) or {}).get("days", 0)
 
 
-def claim_reward(auth, task_code, web_fallback=True) -> tuple:
-    """POST {chat}/activity/growth/tasks/{code}/claim 领奖（M15 实测端点。
-
-    路径含 task_code、无 body。chat 域 400 时降级 web 域 www.workbuddy.cn 同路径，
-    带 Origin/Referer/x-client-platform: web 头（fork ClaimReward 同款）。
-    重复领返回业务错误码（already_claimed），幂等安全。
-    """
-    path = f"{PATH_CLAIM_REWARD}/{task_code}/claim"
-    st, r = do_post(auth, chat_base(auth), path, None)
-    if web_fallback and st == 400:
-        # 400 降级 web 域（fork 实测 Web 成长中心端点）：chat 域路径对部分任务 400
-        web_hdr = {
-            "Authorization": "Bearer " + auth["token"],
-            "Accept": "application/json, text/plain, */*",
-            "Content-Type": "application/json",
-            "Origin": "https://www.workbuddy.cn",
-            "Referer": "https://www.workbuddy.cn/profile/growth-center",
-            "x-client-platform": "web",
-            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                           "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"),
-            "X-User-Id": auth["uid"],
-            "X-Domain": "https://www.workbuddy.cn",
-        }
-        st, r = do_post(auth, "https://www.workbuddy.cn", path, None, headers=web_hdr)
-    return st, r
-
-
-def buddy_adopt(auth, gap=1.05) -> tuple:
-    """领养第一只 Buddy：agree 协议 → buddy/first（幂等，无猫时送 +300c+8e）。
-
-    前置是当日活跃上报（chat_request_send）——缺口门槛返回 HTTP 400
-    "first_buddy task not completed yet"，调用方按预期跳过。返回 (st_first, resp_first)。
-    """
-    do_post(auth, chat_base(auth), PATH_BUDDY_AGREEMENT, {"agree": True})
-    time.sleep(gap)
-    return do_post(auth, chat_base(auth), PATH_BUDDY_FIRST, {})
+def claim_reward(auth, task_code, web_fallback=False, headers=None) -> tuple:
+    """只请求当前任务接口一次。兼容旧参数，不允许拒绝后切换到其它域名。"""
+    if not valid_task_code(task_code):
+        raise TaskStopped("任务编码无效")
+    if task_code == "first_buddy":
+        raise TaskStopped("请本人在官方服务中确认协议并领养 Buddy")
+    return do_post(auth, chat_base(auth), f"{PATH_CLAIM_REWARD}/{task_code}/claim",
+                   None, headers=headers)
 
 
 def chat_event(auth, conversation_id=None, model_id="deepseek-v4-flash",
@@ -273,7 +411,7 @@ def chat_completion(auth, model_id="glm-5.2", prompt="hi", max_tokens=32,
                                  headers=req_headers, method="POST")
     first = ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_task_request(req, timeout=timeout, auth=auth) as r:
             status = r.status
             for raw in r:
                 line = raw.decode("utf-8", "replace")
@@ -291,10 +429,12 @@ def chat_completion(auth, model_id="glm-5.2", prompt="hi", max_tokens=32,
                         pass
             return status, first
     except urllib.error.HTTPError as e:
-        t = e.read().decode("utf-8", "replace")
-        return e.code, t[:200]
+        e.close()
+        return e.code, "对话服务未接受请求"
+    except TaskStopped:
+        raise
     except Exception as e:
-        return -1, repr(e)[:200]
+        return -1, type(e).__name__
 
 class AccountSpacing:
     """Delay between eligible accounts; the first account runs immediately."""

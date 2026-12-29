@@ -53,7 +53,7 @@ func TestDoJSONReadErrorNotClassified(t *testing.T) {
 	})
 	a := &auth.Auth{AccessToken: "at"}
 	// 走一个真实 doJSON 调用链（billingJSON → doJSON）。
-	_, err := c.billingJSON(a, http.MethodGet, "/v2/billing/meter/get-user-resource", nil)
+	_, err := c.billingJSON(a, http.MethodPost, resourceSummaryPath, map[string]any{})
 	if err == nil {
 		t.Fatal("want error on body read failure, got nil")
 	}
@@ -75,7 +75,7 @@ func TestDoJSONReadErrorOnSuccessStatus(t *testing.T) {
 		return readErrResp(200, `{"code":0,"data":{"cre`), nil
 	})
 	a := &auth.Auth{AccessToken: "at"}
-	_, err := c.billingJSON(a, http.MethodGet, "/v2/billing/meter/get-user-resource", nil)
+	_, err := c.billingJSON(a, http.MethodPost, resourceSummaryPath, map[string]any{})
 	if err == nil {
 		t.Fatal("want error on body read failure at 200, got nil")
 	}
@@ -130,6 +130,8 @@ func TestGlobalModelsOnceReadError(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return readErrResp(200, `{"code":0,"data":{"models":[{"id":"m`), nil
 	})
+	c.GlobalEnabled = true
+	c.ChatBaseGlobal = "http://127.0.0.1"
 	_, _, _, _, err := c.globalModelsOnce(globalAuth(), "/v2/enterprises/personal/models")
 	if err == nil {
 		t.Fatal("want error on probe body read failure, got nil")
