@@ -71,6 +71,7 @@
     "token": ""
   },
   "pool": {
+    "single_account": false,
     "max_in_flight": 3,
     "max_in_flight_global": 2,
     "breaker_threshold": 3,
@@ -82,6 +83,7 @@
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5.0,
     "expiring_soon": "168h",
+    "expiring_first": false,
     "cost_explore_interval": "30m"
   },
   "session_sticky": {

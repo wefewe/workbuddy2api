@@ -14,8 +14,7 @@ import (
 )
 
 // fakeUpstreamCredit 构造一个记录每个账号出站 host/path 的 fake upstream。
-// ResourceSummary 走 billingMeterJSON → billingJSON → c.HTTP.Do，因此注入 Transport
-// 即可捕获 realm 路由（base 由 billingBase(a) 决定）。
+// 注入 Transport 捕获 ResourceSummary 的实际路由（base 由 billingBase(a) 决定）。
 func fakeUpstreamCredit(t *testing.T, fn func(r *http.Request) (*http.Response, error)) *upstream.Client {
 	t.Helper()
 	return &upstream.Client{
@@ -37,6 +36,25 @@ func creditResp(body string) *http.Response {
 		StatusCode: 200,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestCollectEnterpriseUnlimited(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "workbuddy-account.json")
+	data := `{"auth":{"accessToken":"fixture"},"account":{"uid":"owner","enterpriseId":"team"}}`
+	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := fakeUpstreamCredit(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v2/billing/meter/get-enterprise-user-usage" {
+			t.Fatalf("wrong enterprise path %q", r.URL.Path)
+		}
+		return creditResp(`{"code":0,"data":{"limitNum":-1,"credit":2}}`), nil
+	})
+	got := collect(dir, up)
+	if len(got) != 1 || !got[0].OK || !got[0].Unlimited || got[0].Remain != nil || got[0].Size != nil || got[0].Used != nil {
+		t.Fatalf("unlimited must have no numerical balance: %+v", got)
 	}
 }
 
@@ -115,16 +133,14 @@ func TestCollectGlobalAccountGoesToGlobalBase(t *testing.T) {
 	}
 }
 
-// TestCollectGlobalPreferNoV2Path global 账号优先 /billing/meter/*（无 /v2）；
-// 404 时 fallback /v2（双路径）。CN 账号单路径 /v2。
-func TestCollectGlobalPreferNoV2Path(t *testing.T) {
+func TestCollectGlobalNoRetryOnMissingSummary(t *testing.T) {
 	auth.SetGlobalEnabled(true)
 	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
 
 	var gz, vz int
 	up := fakeUpstreamCredit(t, func(r *http.Request) (*http.Response, error) {
 		if r.Host == "billing.global.example" {
-			if r.URL.Path == "/billing/meter/get-user-resource" {
+			if r.URL.Path == "/billing/meter/get-user-resource-summary" {
 				gz++
 				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")),
 					Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
@@ -139,14 +155,12 @@ func TestCollectGlobalPreferNoV2Path(t *testing.T) {
 	writeTestAuth(t, dir, "globaluid-00000001", "at-global", "www.workbuddy.ai", "global")
 	collect(dir, up)
 
-	if gz != 1 || vz != 1 {
-		t.Errorf("global 路径调用: 无/v2=%d /v2=%d, want 1/1 (404 双路径 fallback)", gz, vz)
+	if gz != 1 || vz != 0 {
+		t.Errorf("global calls: summary=%d other=%d, want 1/0", gz, vz)
 	}
 }
 
-// TestCollectCNZeroRegression CN 账号仍单路径 /v2/billing/meter/get-user-resource，
-// 不发 /billing/meter/* 探测（零回归）。
-func TestCollectCNZeroRegression(t *testing.T) {
+func TestCollectCNUsesSummary(t *testing.T) {
 	auth.SetGlobalEnabled(true)
 	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
 
@@ -160,8 +174,8 @@ func TestCollectCNZeroRegression(t *testing.T) {
 	writeTestAuth(t, dir, "cnuid-00000002", "at-cn", "www.codebuddy.cn", "")
 	collect(dir, up)
 
-	if len(calls) != 1 || calls[0] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("CN billing calls=%v want single /v2 path", calls)
+	if len(calls) != 1 || calls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("CN billing calls=%v want single summary", calls)
 	}
 }
 
@@ -183,6 +197,7 @@ func TestCollectEmptyTokenFileSkipped(t *testing.T) {
 		t.Errorf("accounts=%+v want 0（空 token 文件被 Parse 跳过）", accounts)
 	}
 }
+
 // TestCollectLoadsNonHyphenAuthFile (P2-10 RED)：collect 此前私用
 // workbuddy-*.json 窄 glob，不带连字符的文件被跳过；改为 auth.LoadAuthFiles
 // 后应与网关口径一致（宽侧 workbuddy*.json）。

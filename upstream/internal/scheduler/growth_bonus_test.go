@@ -99,9 +99,6 @@ func (s *bonusChainStub) handler() http.Handler {
 			w.Write([]byte(`{"code":0,"data":{"cards_granted":1,"credit_granted":0,"energy_granted":2,"chances_granted":1}}`))
 		case "/activity/growth/lottery/chances":
 			w.Write([]byte(`{"code":0,"data":{"balance":0}}`))
-		case "/activity/growth/buddy/info":
-			// runActivity 里 travelAdoptForce 会查有无猫：已有猫 → 跳过领养，不干扰链。
-			w.Write([]byte(`{"code":0,"data":{"buddy":{"id":1,"name":"档案喵"}}}`))
 		default:
 			http.Error(w, "not found", 404)
 		}
