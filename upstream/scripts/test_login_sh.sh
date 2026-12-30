@@ -104,10 +104,10 @@ t1() {
     else
         fail "缺少「不可写」指引（诊断仍是死代码？）"
     fi
-    if grep -q "Traceback" <<<"$OUT"; then
-        ok "Traceback 仍在（raise 保留，语义同 issue 修复方向 1）"
+    if grep -q "凭证未保存" <<<"$OUT" && ! grep -q "Traceback" <<<"$OUT"; then
+        ok "明确报告保存失败，未回显异常或目录中的私密信息"
     else
-        fail "Traceback 消失了（不应吞异常）"
+        fail "缺少脱敏的保存失败提示"
     fi
     if grep -q "chown -R 10001:10001" <<<"$OUT"; then
         ok "指引含 chown 命令"

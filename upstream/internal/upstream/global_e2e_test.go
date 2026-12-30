@@ -216,17 +216,9 @@ func findNonZeroCodes(body string) []string {
 	return out
 }
 
-// resourceBody get-user-resource 请求体（生产 UserResource 同款）。
+// 汇总只需要空的 JSON 对象。
 func resourceBody() map[string]any {
-	now := time.Now()
-	return map[string]any{
-		"PageNumber":               1,
-		"PageSize":                 100,
-		"ProductCode":              "p_tcaca",
-		"Status":                   []int{0, 3},
-		"PackageEndTimeRangeBegin": now.Format("2006-01-02 15:04:05"),
-		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format("2006-01-02 15:04:05"),
-	}
+	return map[string]any{}
 }
 
 // ============================================================================
@@ -306,7 +298,7 @@ func TestGlobalE2EProbeChatVariants(t *testing.T) {
 }
 
 // ============================================================================
-// 2. Billing 路径定序（R1）：get-user-resource 无 /v2 是否可用？
+// 2. Billing 只使用资源汇总路径，不记录账单原文。
 // ============================================================================
 func TestGlobalE2EBillingOrdering(t *testing.T) {
 	cl := globalE2EClient()
@@ -314,18 +306,8 @@ func TestGlobalE2EBillingOrdering(t *testing.T) {
 	raw, _ := json.Marshal(resourceBody())
 	headers := func(req *http.Request, ac *auth.Auth) { cl.BillingHeaders(req, ac) }
 
-	for i, p := range []string{"/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"} {
-		status, body := doProbe(cl, a, http.MethodPost, globalE2EBase+p, headers, raw)
-		captureNonZeroCodes(t, "billing:"+p, status, body)
-		logResp(t, "Billing "+p, status, body, 600)
-		if status >= 200 && status < 300 {
-			t.Logf("结论#2: %s 直接通 → workbuddy.ai 走无 /v2 前缀（R1 成立）", p)
-			return
-		}
-		if i == 0 {
-			t.Logf("结论#2 (首探): 无 /v2 路径返回 %d（非 2xx）→ 生产 billingMeterJSON 只在 404 时换 /v2，需人工判定是否要放宽", status)
-		}
-	}
+	status, _ := doProbe(cl, a, http.MethodPost, globalE2EBase+resourceSummaryPath, headers, raw)
+	t.Logf("billing summary HTTP %d", status)
 }
 
 // ============================================================================
@@ -543,7 +525,7 @@ func TestGlobalE2EErrorCodeSemantics(t *testing.T) {
 	eps := []endpoint{
 		{"chat console", http.MethodPost, globalE2EBase + "/console/chat/completions", chatHeaders, rawChat},
 		{"chat v2", http.MethodPost, globalE2EBase + "/v2/chat/completions", chatHeaders, rawChat},
-		{"billing get-resource", http.MethodPost, globalE2EBase + "/billing/meter/get-user-resource", billHeaders, raw},
+		{"billing summary", http.MethodPost, globalE2EBase + resourceSummaryPath, billHeaders, raw},
 		{"models v2", http.MethodGet, globalE2EBase + "/v2/enterprises/personal/models", commonHeaders, nil},
 		{"trial POST", http.MethodPost, globalE2EBase + "/billing/ide/trial", billHeaders, nil},
 	}

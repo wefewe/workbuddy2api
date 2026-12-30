@@ -10,13 +10,13 @@
 //	 "total":{"remain":N,"used":N,"size":N,"accounts":N,"ok":N,"failed":N},
 //	 "accounts":[{"uid","nickname","remain","used","size","packages","ok","error?"}]}
 //
-// realm 感知：复用 upstream.Client（auth.Parse + upstream.New），global 账号查积分
-// 走 workbuddy.ai /billing/meter/*（404 回落 /v2），CN 账号维持 codebuddy.cn
-// /v2/billing/meter/get-user-resource（现状逐字）。聚合口径即 upstream.ResourceSummary。
+// 个人资源汇总和企业额度分别查询所属版本的账单域，不跨域回退。
+// 不限量的企业额度独立展示，不纳入数字汇总。
 package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -27,14 +27,15 @@ import (
 )
 
 type accountResult struct {
-	UID      string `json:"uid"`
-	Nickname string `json:"nickname"`
-	Remain   *int64 `json:"remain"`
-	Used     *int64 `json:"used"`
-	Size     *int64 `json:"size"`
-	Packages int    `json:"packages,omitempty"`
-	OK       bool   `json:"ok"`
-	Error    string `json:"error,omitempty"`
+	UID       string `json:"uid"`
+	Nickname  string `json:"nickname"`
+	Remain    *int64 `json:"remain"`
+	Used      *int64 `json:"used"`
+	Size      *int64 `json:"size"`
+	Packages  int    `json:"packages,omitempty"`
+	Unlimited bool   `json:"unlimited,omitempty"`
+	OK        bool   `json:"ok"`
+	Error     string `json:"error,omitempty"`
 }
 
 func main() {
@@ -75,7 +76,10 @@ func collect(authDir string, up *upstream.Client) []accountResult {
 			continue
 		}
 		remain, used, size, packs, err := up.ResourceSummary(a)
-		if err != nil {
+		if errors.Is(err, upstream.ErrUnlimitedEnterprise) {
+			res.OK = true
+			res.Unlimited = true
+		} else if err != nil {
 			res.Error = err.Error()
 		} else {
 			res.Remain = &remain
@@ -93,10 +97,13 @@ func collect(authDir string, up *upstream.Client) []accountResult {
 // printAccounts 汇总并输出结果：-pretty 走人类可读日报，否则 JSON（与老版输出一致）。
 func printAccounts(accounts []accountResult, pretty bool) {
 	var totalRemain, totalUsed, totalSize int64
-	okCount := 0
+	okCount, unlimited := 0, 0
 	for _, a := range accounts {
 		if a.OK {
 			okCount++
+			if a.Unlimited {
+				unlimited++
+			}
 			if a.Remain != nil {
 				totalRemain += *a.Remain
 			}
@@ -116,12 +123,13 @@ func printAccounts(accounts []accountResult, pretty bool) {
 		"service": "workbuddy",
 		"ts":      time.Now().Unix(),
 		"total": map[string]any{
-			"remain":   totalRemain,
-			"used":     totalUsed,
-			"size":     totalSize,
-			"accounts": len(accounts),
-			"ok":       okCount,
-			"failed":   len(accounts) - okCount,
+			"remain":    totalRemain,
+			"used":      totalUsed,
+			"size":      totalSize,
+			"accounts":  len(accounts),
+			"ok":        okCount,
+			"unlimited": unlimited,
+			"failed":    len(accounts) - okCount,
 		},
 		"accounts": accounts,
 	}
@@ -131,10 +139,13 @@ func printAccounts(accounts []accountResult, pretty bool) {
 
 // printPretty 人类可读日报：四行汇总，无账号明细。
 func printPretty(accounts []accountResult, totalRemain, totalUsed, totalSize int64, okCount int) {
-	withBalance := 0
+	withBalance, unlimited := 0, 0
 	var failed []string
 	for _, a := range accounts {
-		if a.OK && a.Remain != nil && *a.Remain > 0 {
+		if a.OK && a.Unlimited {
+			unlimited++
+			withBalance++
+		} else if a.OK && a.Remain != nil && *a.Remain > 0 {
 			withBalance++
 		}
 		if !a.OK {
@@ -151,6 +162,9 @@ func printPretty(accounts []accountResult, totalRemain, totalUsed, totalSize int
 	}
 	fmt.Printf("📊 WorkBuddy 积分日报\n")
 	fmt.Printf("账号: %d/%d\n", withBalance, len(accounts))
+	if unlimited > 0 {
+		fmt.Printf("企业不限量: %d（不计入数值合计）\n", unlimited)
+	}
 	fmt.Printf("总计: %d/%d\n", totalRemain, totalSize)
 	fmt.Printf("剩余: %d%%\n", pct)
 	for _, f := range failed {
