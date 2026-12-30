@@ -34,12 +34,13 @@ func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]s
 
 // PrepareBodyOptWithEffortsAndDefault 在 PrepareBodyOptWithEfforts 基础上按模型
 // reasoning.defaultEffort 补默认档（缺显式 effort 时优先用模型声明档，空串/未知回退硬编码）。
+// 无法安全转换的工具选择返回 nil，调用方必须中止本次请求。
 func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string) []byte {
 	if len(src) == 0 {
 		return src
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil {
+	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
 		return src
 	}
 	obj["stream"] = true
@@ -55,12 +56,15 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	//   - 翻译后删别名字段（上游 Go struct 未知字段宽松，但留着徒增 body 体积与
 	//     排障噪音）。
 	translateMaxCompletionTokens(obj)
+	normalizeStopParameter(obj)
 	// stream_options 仅当 body 未显式带时补 {include_usage: true}（D7）：
 	// 官方 CLI 流式必发该字段，上游据此在末帧返回 usage 用量；显式带则不覆盖。
 	if _, has := obj["stream_options"]; !has {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
-	normalizeToolChoice(obj)
+	if err := normalizeToolChoice(obj); err != nil {
+		return nil
+	}
 	normalizeToolPatterns(obj)
 	// Kimi 系模型对「只有 enum、没有 type」的工具属性做严格校验（上游 11133）：
 	// 在出站前补 type，属于「让请求通过」的安全网，与 normalizeToolPatterns 同口径。
@@ -138,6 +142,25 @@ func translateMaxCompletionTokens(obj map[string]any) {
 			obj["max_tokens"] = int64(v)
 		}
 	}
+}
+
+// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配为上游 Go
+// 请求的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发送 [""]；
+// 数组与 null 原样保留，其他类型维持现状交给上游校验。
+func normalizeStopParameter(obj map[string]any) {
+	stop, exists := obj["stop"]
+	if !exists {
+		return
+	}
+	value, ok := stop.(string)
+	if !ok {
+		return
+	}
+	if value == "" {
+		delete(obj, "stop")
+		return
+	}
+	obj["stop"] = []string{value}
 }
 
 // effortRank 档位从低到高。
@@ -303,57 +326,6 @@ func ensureConsoleSystem(body []byte) []byte {
 		return body
 	}
 	return out
-}
-
-// normalizeToolChoice 按上游 Go struct（string 类型）改写 OpenAI tool_choice。
-//   - "none"            → 删 tool_choice + 删 tools/functions
-//   - {"type":"none"}   → 同上
-//   - {"type":"auto"/"required"} → 字符串 "auto"/"required"
-//   - {"type":"function","function":{"name":"x"}} → 字符串 "x"
-//   - 其他对象/非标量 → 删 tool_choice
-func normalizeToolChoice(obj map[string]any) {
-	suppress := func() {
-		delete(obj, "tools")
-		delete(obj, "functions")
-	}
-	tc, present := obj["tool_choice"]
-	if !present {
-		return
-	}
-	switch v := tc.(type) {
-	case string:
-		if strings.EqualFold(strings.TrimSpace(v), "none") {
-			delete(obj, "tool_choice")
-			suppress()
-		}
-	case map[string]any:
-		typ, _ := v["type"].(string)
-		typ = strings.ToLower(strings.TrimSpace(typ))
-		switch typ {
-		case "none":
-			delete(obj, "tool_choice")
-			suppress()
-		case "auto", "required":
-			obj["tool_choice"] = typ
-		case "function":
-			name := ""
-			if fn, ok := v["function"].(map[string]any); ok {
-				name, _ = fn["name"].(string)
-			}
-			if name == "" {
-				name, _ = v["name"].(string)
-			}
-			if name = strings.TrimSpace(name); name != "" {
-				obj["tool_choice"] = name
-			} else {
-				obj["tool_choice"] = "auto"
-			}
-		default:
-			delete(obj, "tool_choice")
-		}
-	default:
-		delete(obj, "tool_choice")
-	}
 }
 
 // normalizeToolPatterns 归一化工具声明里 pattern 的非标准转义 `\_`（→ `_`）。

@@ -13,7 +13,7 @@ func TestRefreshRetryAfterBounded(t *testing.T) {
 	for _, tc := range []struct {
 		header, body string
 		want         time.Duration
-	}{{"", "", 5 * time.Minute}, {"1", "", 5 * time.Minute}, {"900", "", 15 * time.Minute}, {"999999999", "", 6 * time.Hour}, {"", `{"retry_after":900}`, 15 * time.Minute}, {"", `{"retry_policy":{"retry_after":1200}}`, 20 * time.Minute}} {
+	}{{"", "", 5 * time.Minute}, {"1", "", 5 * time.Minute}, {"900", "", 15 * time.Minute}, {"999999999", "", 6 * time.Hour}, {"999999999", `{"retry_after":1200}`, 20 * time.Minute}, {"86400", "", 24 * time.Hour}, {"", `{"retry_after":900}`, 15 * time.Minute}, {"", `{"retry_policy":{"retry_after":1200}}`, 20 * time.Minute}} {
 		h := http.Header{}
 		h.Set("Retry-After", tc.header)
 		if got := refreshRetryAfter(h, []byte(tc.body)); got != tc.want {
@@ -31,8 +31,8 @@ func TestRefreshRetryAfterBounded(t *testing.T) {
 func TestRefreshPausedSkipsNetworkAndCallbacks(t *testing.T) {
 	c := New()
 	c.RefreshPaused = func(uid string) bool { return uid == "u" }
-	c.OnRefreshRateLimit = func(string, time.Duration) { t.Fatal("local guard is not a new upstream failure") }
-	c.OnRefreshSuccess = func(string) { t.Fatal("blocked refresh cannot count as success") }
+	c.OnRefreshRateLimit = func(*auth.Auth, time.Duration) { t.Fatal("local guard is not a new upstream failure") }
+	c.OnRefreshSuccess = func(*auth.Auth) { t.Fatal("blocked refresh cannot count as success") }
 	if err := c.RefreshToken(&auth.Auth{UID: "u"}); err == nil {
 		t.Fatal("expected local hold")
 	}
@@ -52,13 +52,13 @@ func TestRefreshRateLimitCallbackUsesActualRefreshResponse(t *testing.T) {
 		c := New()
 		c.ChatBaseCN = srv.URL
 		limits, successes := 0, 0
-		c.OnRefreshRateLimit = func(uid string, d time.Duration) {
+		c.OnRefreshRateLimit = func(a *auth.Auth, d time.Duration) {
 			limits++
-			if uid != "u" || d != 15*time.Minute {
-				t.Errorf("callback uid=%s wait=%v", uid, d)
+			if a.UID != "u" || d != 15*time.Minute {
+				t.Errorf("callback uid=%s wait=%v", a.UID, d)
 			}
 		}
-		c.OnRefreshSuccess = func(string) { successes++ }
+		c.OnRefreshSuccess = func(*auth.Auth) { successes++ }
 		_ = c.RefreshToken(&auth.Auth{UID: "u", AccessToken: "old", RefreshToken: "old-refresh"})
 		srv.Close()
 		wantLimits, wantSuccesses := 0, 0

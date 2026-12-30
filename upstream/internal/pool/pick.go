@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"time"
 
@@ -32,7 +33,7 @@ func (p *Pool) Pick(model string) *auth.Auth {
 // 此时退回最近最少使用 LRU 账号），迫使高并发请求发散，而不是全部撞同一高分账号。
 // minPickGap=0（测试用）时过滤恒通过，退化为纯加权随机。
 // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效；PickExcluding 传 ""）。
-// realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
+// realm 非空时候选过滤叠加 NativeRealm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
 // 注意：模型豁免只进 normal 选号（候选 healthy 判定）；全冷却兜底不参与模型豁免——
 // 兜底本来就是在"无任何 direct 可用"时的降级，切模型可用性已在 normal 阶段体现。
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
@@ -45,7 +46,18 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		e.pruneExpiredModelCooldowns(now)
 		e.pruneExpiredModelCosts(now)
 	}
-	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
+	realm = p.singleRealmLocked(realm)
+	if p.heldStateLocked(realm) != "" {
+		return nil
+	}
+	// Full rosters never admit a standby on a request-level retry.
+	if !p.singleAccount && p.activeLimit > 0 && len(tried) > 0 {
+		return nil
+	}
+	grow := p.canGrowLocked(realm, now)
+	realmOK := func(e *entry) bool {
+		return (realm == "" || e.a.NativeRealm() == realm) && (grow || p.permitsLocked(e))
+	}
 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
 	if reqModel != "" {
 		healthyOf = func(e *entry) bool { return realmOK(e) && e.healthyForModel(now, reqModel) }
@@ -78,9 +90,12 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	if len(cands) == 0 {
+		if p.fixedAccountsLocked() {
+			return nil
+		} // 固定模式不得在全冷却时提前重试
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, now, realm)
+		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
 	}
 	// top5 短名单按三因子权重降序截断（而非 credits 单纯降序）：否则闲置补偿
 	// 根本进不了短名单决策，低 credits 但久置的账号会永远排不进 top5。
@@ -88,6 +103,10 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 抽签权重共享同一基准，两个阶段权重可比（旧实现 pickWeighted 在 eligible 子集
 	// 上重取 max，全集最大 credits 号被 minPickGap 挤出后子集 max 偏小，剩余号的
 	// credits 比例整体膨胀 k=全集max/子集max，credits 项相对 idle/success 被放大）。
+	var roster []*entry
+	if grow {
+		roster = slices.Clone(cands)
+	}
 	var maxCredits int64
 	for _, e := range cands {
 		if e.credits > maxCredits {
@@ -109,15 +128,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 为什么用硬过滤而非仅排序：pickWeighted 会在候选内加权随机，只排序的话
 	// 收费号仍有机会抽中，达不到"优先免费"的语义。
 	costTier := func(e *entry) (int, float64) {
-		mc, ok := e.modelCostOf(reqModel, now)
-		if !ok {
-			return 1, 0
-		}
-		ti := mc.costTier()
-		if ti != 2 {
-			return ti, 0
-		}
-		return ti, mc.costPerReq()
+		return e.selectionCost(reqModel, now)
 	}
 	bestTier := 2
 	hasTier1 := false
@@ -215,7 +226,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	var e *entry
-	if len(eligible) == 0 {
+	if len(tried) == 0 {
+		// 比较整层候选，避免临期账号仅因基础权重较小而在 Top5 被截断。
+		e = p.firstExpiringLocked(ws, now)
+	}
+	if e == nil && len(eligible) == 0 {
 		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
 		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
 		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
@@ -226,7 +241,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 				e = c
 			}
 		}
-	} else {
+	} else if e == nil {
 		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集，权重直接用预计算值
 	}
 	if explored {
@@ -236,6 +251,10 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
 			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
 	}
+	if grow {
+		p.growActiveLocked(e, roster)
+	}
+	p.pinLocked(e)
 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 	p.pickSeq++
 	e.usedSeq = p.pickSeq // 单调序号：保证 usedSeq 严格全序（防惊群/LRU 的权威依据）
@@ -243,23 +262,19 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 }
 
 // pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
-// 分级：disabled 永不参与；CoolHard（余额耗尽，等签到的号）同样排除——调了必 402，浪费轮换并产生噪音日志；
-// CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
+// 仅允许纯本地退避或熔断参与，短时余额冷却与硬余额冷却均排除。
 // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm string) *auth.Auth {
+func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string) *auth.Auth {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
 		}
-		if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
-			continue // 禁用/手动停用的账号永不参与兜底
-		}
-		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
-			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
+		if !e.dispatchAllowed(now, model) {
+			continue
 		}
 		if p.inFlightFull(e) {
 			continue
@@ -310,6 +325,17 @@ type weighted struct {
 	w       float64
 	tier    int     // costTier 结果缓存（0 免费 / 1 无观测 / 2 收费）
 	costReq float64 // CostPerReq 缓存（tier 2 排序用；tier 0/1 恒 0）
+}
+
+func (e *entry) selectionCost(model string, now time.Time) (int, float64) {
+	mc, ok := e.modelCostOf(model, now)
+	if !ok {
+		return 1, 0
+	}
+	if tier := mc.costTier(); tier != 2 {
+		return tier, 0
+	}
+	return 2, mc.costPerReq()
 }
 
 // expiringWeight 快过期积分占比的权重系数（三因子之一，issue:积分过期）。
@@ -388,8 +414,8 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 	// 不用就作废。creditsExpiring 占总量比例越高，越应优先被消耗——把"快过期
 	// 占比"作为一个独立的强权重项（×expiringWeight），让快过期积分多的号优先选。
 	// 与成本分层（costTier 优先免费）正交：那是按"实测扣费"分层，这是按"过期紧迫度"。
-	if e.credits > 0 && e.creditsExpiring > 0 {
-		w += float64(e.creditsExpiring) / float64(e.credits) * expiringWeight
+	if expiring := p.expiringCredits(e, now); expiring > 0 {
+		w += float64(expiring) / float64(e.credits) * expiringWeight
 	}
 	// 2. 闲置补偿。
 	if e.lastUsed.IsZero() {

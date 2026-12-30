@@ -123,13 +123,11 @@ func TestGlobalChatNoFallbackOn404(t *testing.T) {
 	}
 }
 
-// TestGlobalBillingUsesBillingMeterThenV2Fallback 断言 global billing 先打 /billing/meter/*
-// 404 时 fallback /v2/billing/meter/*；CN billing 直接 /v2/billing/meter/*（现状逐字）。
-func TestGlobalBillingUsesBillingMeterThenV2Fallback(t *testing.T) {
+func TestGlobalBillingDoesNotRetryMissingSummary(t *testing.T) {
 	var billingCalls []string
 	billSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		billingCalls = append(billingCalls, r.URL.Path)
-		if r.URL.Path == "/billing/meter/get-user-resource" {
+		if r.URL.Path == "/billing/meter/get-user-resource-summary" {
 			w.WriteHeader(404)
 			_, _ = w.Write([]byte(`{"code":404,"msg":"nope"}`))
 			return
@@ -145,17 +143,13 @@ func TestGlobalBillingUsesBillingMeterThenV2Fallback(t *testing.T) {
 	defer chatSrv.Close()
 
 	c := globalTestClient(t, chatSrv, billSrv)
-	remain, err := c.UserResource(globalAcct())
-	if err != nil {
-		t.Fatalf("global billing: %v", err)
+	_, err := c.UserResource(globalAcct())
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status != 404 {
+		t.Fatalf("missing summary must be unknown: %v", err)
 	}
-	if remain != 0 {
-		t.Errorf("remain=%d want 0", remain)
-	}
-	if len(billingCalls) != 2 ||
-		billingCalls[0] != "/billing/meter/get-user-resource" ||
-		billingCalls[1] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("global billing fallback calls=%v want [/billing/meter/get-user-resource, /v2/billing/meter/get-user-resource]", billingCalls)
+	if len(billingCalls) != 1 || billingCalls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("global billing must not switch endpoints: %v", billingCalls)
 	}
 }
 

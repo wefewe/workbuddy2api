@@ -55,9 +55,15 @@ func TestRealmAwareAvailableForModelGlobalDisabled(t *testing.T) {
 	if got := fn("global:gpt-5.4"); len(got) != 0 {
 		t.Errorf("global disabled: AvailableForModel(global:gpt-5.4)=%v want empty", got)
 	}
-	// 裸名 → cn：该账号被当作 cn 可见（现状等价，纯 CN 锁定）。
-	if got := fn("glm-5.2"); !reflect.DeepEqual(got, []string{"g1"}) {
-		t.Errorf("global disabled: AvailableForModel(glm-5.2)=%v want [g1]", got)
+	// 关闭国际版不会把凭据转换成国内版。裸名和显式 cn 均须排除。
+	for _, model := range []string{"glm-5.2", "cn:glm-5.2"} {
+		if got := fn(model); len(got) != 0 {
+			t.Errorf("global disabled: AvailableForModel(%q)=%v want empty", model, got)
+		}
+	}
+	auth.SetGlobalEnabled(true)
+	if got := fn("global:gpt-5.4"); !reflect.DeepEqual(got, []string{"g1"}) {
+		t.Errorf("global enabled again: got %v, want [g1]", got)
 	}
 }
 

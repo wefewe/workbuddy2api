@@ -35,6 +35,7 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
 	defer p.mu.RUnlock()
 
 	now := time.Now()
+	prioritize := p.expiringFirst && p.expiryWindow > 0 && !p.singleAccount
 	// 候选集已由调用方按 realm + 模型可用性筛过；这里按池内实时状态再过滤一次，缩掉
 	// 「筛完到此刻之间刚进冷却 / 刚被手动停用」的时间窗 —— 否则会把一个已经不可用的号
 	// 绑给会话，下一跳又得解绑重来。
@@ -42,7 +43,10 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
 	var maxCredits int64
 	for _, uid := range candidates {
 		e, found := p.byUID[uid]
-		if !found || !e.healthyForModel(now, model) {
+		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
+			continue
+		}
+		if prioritize && (p.inFlightFull(e) || !p.creditFloorOKLocked(e)) {
 			continue
 		}
 		live = append(live, e)
@@ -58,6 +62,12 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
 	ws := make([]weighted, len(live))
 	for i, e := range live {
 		ws[i] = weighted{e: e, w: p.weightOf(e, maxCredits, now)}
+		if prioritize {
+			ws[i].tier, ws[i].costReq = e.selectionCost(model, now)
+		}
+	}
+	if e := p.firstExpiringLocked(ws, now); e != nil {
+		return e.a.UID
 	}
 	return p.pickWeighted(ws).a.UID
 }

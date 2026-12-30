@@ -12,7 +12,7 @@ func TestRefreshRiskBoundsExpiryAndIndependence(t *testing.T) {
 		p := New("")
 		p.Add(&auth.Auth{UID: "risk"})
 		p.Add(&auth.Auth{UID: "healthy"})
-		now := time.Now()
+		now := time.Now().Truncate(time.Second)
 		e := p.byUID["risk"]
 		p.noteRefreshRateLimitedLocked(e, tc.input, now)
 		if e.refreshRisk.Until != now.Add(tc.want).Unix() {
