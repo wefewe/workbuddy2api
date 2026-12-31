@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"workbuddy2api/internal/config"
 	"workbuddy2api/internal/prompt"
@@ -77,6 +79,12 @@ type Config struct {
 		BillingBase string `json:"billing_base"`
 	} `json:"global"`
 
+	// Models 模型访问控制。裸名作用于两域，cn:/global: 只作用于对应域。
+	Models struct {
+		Hidden  []string `json:"hidden"`  // 黑名单：列表隐藏 + 点名拒绝
+		Allowed []string `json:"allowed"` // 白名单：空=不启用；非空时仅允许列表内模型
+	} `json:"models"`
+
 	Upstream struct {
 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -125,6 +133,9 @@ type Config struct {
 		// HTTP2 出站启用 HTTP/2（issue #392）。默认 false：现行 HTTP/1.1 路径经过
 		// 长流/代理/WAF 验证；开启前请确认 SSE 长流与线路代理在目标网络可用。
 		HTTP2 bool `json:"http2"`
+		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
+		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
+		DeviceHeaders string `json:"device_headers"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -140,15 +151,7 @@ type Config struct {
 		SanitizeExtraRewrites [][2]string `json:"sanitize_extra_rewrites"`
 	} `json:"features"`
 
-	Prompt struct {
-		// Mode passthrough（默认）= 透传客户端原始 system（降级重试仍会切到 Degraded）；
-		// custom = 网关用自有系统提示词替换客户端 system/developer（显式配置仍可覆盖回替换）；
-		// append = 两者并用：开头连续 system/developer 块后插网关 system，既有消息逐字不动（issue #129）。
-		Mode string `json:"mode"` // "custom" / "append" / "passthrough"
-		// File 提示词文件路径；空 = 中性兜底 prompt.Degraded（issue #498 起不再内置人设）；
-		// 路径非空但不可读 → 启动报错（fail fast，避免静默回落到兜底文本）。
-		File string `json:"file"`
-	} `json:"prompt"`
+	Prompt promptConfig `json:"prompt"`
 
 	// PromptText 解析后的系统提示词文本（custom/append 模式使用）。
 	PromptText string `json:"-"`
@@ -171,6 +174,9 @@ type Config struct {
 		LargeRequestBudget int `json:"large_request_budget"`
 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
+		SingleAccount            bool   `json:"single_account"`       // 每个版本固定一个接单账号，默认关，支持热加载
+		ActiveAccountLimit       int    `json:"active_account_limit"` // 每个版本固定接单人数上限，0 关闭，单账号模式优先
+		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
 		MaxInFlightGlobal        int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 403 风控分档），0 = 回落 max_in_flight
@@ -188,6 +194,8 @@ type Config struct {
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// ExpiringFirst 仅在首次分配时优先消耗最早到期的积分。默认关闭。
+		ExpiringFirst bool `json:"expiring_first"`
 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
 		// tier 1-only（探索=搭车改道，零新增上游请求；成功即毕业，失败走既有
@@ -247,6 +255,7 @@ func Default() *Config {
 	c.Upstream.UAStyle = "desktop"
 	// 大请求体压缩默认开：省的是本机出口带宽（issue #297 实测 1Mbps 出口下 3MB 差 20s+）。
 	c.Upstream.GzipBody = true
+	c.Upstream.DeviceHeaders = "hub"
 	c.Features.SanitizeBlacklistFingerprints = true
 	reasoningFallback := true
 	c.ReasoningAsContent = &reasoningFallback
@@ -276,14 +285,28 @@ func Default() *Config {
 
 // Load 从文件读，再用 WB2A_* env 覆盖。
 func Load(path string) (*Config, error) {
+	if path == "" {
+		return decodeConfig(nil)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return decodeConfig(raw)
+}
+
+// decodeConfig 让启动和热加载验证同一份文件内容。nil 表示纯默认值加环境变量。
+func decodeConfig(raw []byte) (*Config, error) {
 	c := Default()
-	if path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read config: %w", err)
-		}
+	if raw != nil {
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
+		}
+		if err := validatePoolFlags(raw); err != nil {
+			return nil, err
+		}
+		if err := validatePromptShape(raw, "config"); err != nil {
+			return nil, err
 		}
 	}
 	applyEnv(c)
@@ -320,7 +343,7 @@ func applyEnv(c *Config) {
 		c.ReasoningAsContent = &on
 	}
 	if v := strings.TrimSpace(os.Getenv("WB2A_PROXIES")); v != "" {
-		var table map[string]string
+		var table ProxyTable
 		if err := json.Unmarshal([]byte(v), &table); err == nil {
 			c.Proxies = table
 		}
@@ -376,6 +399,9 @@ func applyEnv(c *Config) {
 			c.Upstream.HTTP2 = b
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+		c.Upstream.DeviceHeaders = v
+	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
@@ -386,6 +412,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_PROMPT_FILE"); v != "" {
 		c.Prompt.File = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_CROSS_REALM")); v != "" {
+		c.Pool.CrossRealm = v
 	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
@@ -426,15 +455,16 @@ func (c *Config) normalize() error {
 			}
 			u, err := url.Parse(v)
 			if err != nil {
-				return fmt.Errorf("proxies[%s]: %w", n, err)
+				// url.Parse 的错误包含原始地址，可能带有认证信息。
+				return fmt.Errorf("proxies[%s]: 地址格式错误", n)
 			}
 			switch strings.ToLower(u.Scheme) {
 			case "http", "https", "socks5", "socks5h":
 			default:
 				return fmt.Errorf("proxies[%s]: 不支持的协议 %q（只能是 http/https/socks5/socks5h）", n, u.Scheme)
 			}
-			if u.Host == "" {
-				return fmt.Errorf("proxies[%s]: 地址缺少主机名（%q）", n, v)
+			if u.Hostname() == "" {
+				return fmt.Errorf("proxies[%s]: 地址缺少主机名", n)
 			}
 			clean[n] = v
 		}
@@ -488,6 +518,16 @@ func (c *Config) normalize() error {
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Pool.CrossRealm)) {
+	case "", "off":
+		c.Pool.CrossRealm = "off"
+	case "merge":
+		c.Pool.CrossRealm = "merge"
+	case "cn_first":
+		c.Pool.CrossRealm = "cn_first"
+	default:
+		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
+	}
 	if c.SessionTTL, err = time.ParseDuration(c.SessionSticky.TTL); err != nil {
 		return fmt.Errorf("session_sticky.ttl: %w", err)
 	}
@@ -517,9 +557,9 @@ func (c *Config) normalize() error {
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = 5.0
 	}
-	// 快过期窗口：空值回落默认 168h（Default 已置；此兜底覆盖显式 ""）；显式 "0"/负值 = 禁用分桶。
+	// 缺省时 Default 已设置 168h。显式留空与 "0" 一样关闭临期分桶。
 	if c.Pool.ExpiringSoon == "" {
-		c.Pool.ExpiringSoon = "168h"
+		c.Pool.ExpiringSoon = "0"
 	}
 	if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
 		return fmt.Errorf("pool.expiring_soon: %w", err)
@@ -579,6 +619,76 @@ func (c *Config) normalize() error {
 	return c.normalizePrompt()
 }
 
+type promptConfig struct {
+	// passthrough（默认）保留客户端 system，custom 替换，append 追加。
+	Mode   string       `json:"mode"`
+	File   string       `json:"file"`
+	Models prompt.Rules `json:"models,omitempty"`
+}
+
+// encoding/json 会忽略字符串上的 null、按大小写折叠匹配结构体字段，
+// 并合并重复对象。启动和热重载都须在安装新规则前排除这些歧义。
+// 只展开提示词段，模型 ID 按原样区分大小写，旧配置的无关字段继续忽略。
+func validatePromptShape(raw []byte, section string) error {
+	if section == "prompt" && !utf8.Valid(raw) {
+		return fmt.Errorf("prompt: expected UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return fmt.Errorf("%s: expected an object", section)
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key := token.(string) // 已通过完整 JSON 解析，此处是对象的键。
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		next := ""
+		switch section {
+		case "config":
+			if !strings.EqualFold(key, "prompt") {
+				continue
+			}
+			if key != "prompt" {
+				return fmt.Errorf("prompt: expected lowercase field name")
+			}
+			next = "prompt"
+		case "prompt":
+			switch key {
+			case "models":
+				next = "prompt.models"
+			case "mode", "file":
+			default:
+				if strings.EqualFold(key, "models") || strings.EqualFold(key, "mode") || strings.EqualFold(key, "file") {
+					return fmt.Errorf("prompt: expected lowercase field names")
+				}
+				continue
+			}
+		case "prompt.models":
+			next = "prompt.models.*"
+		case "prompt.models.*":
+			if key != "mode" && key != "text" {
+				return fmt.Errorf("prompt.models: expected only mode and text")
+			}
+		}
+		if seen[key] || bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("%s: duplicate or null prompt field", section)
+		}
+		seen[key] = true
+		if next != "" {
+			if err := validatePromptShape(value, next); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词文本（custom/append 模式）。
 //
 // mode 非法（非 custom/append/passthrough）启动报错，避免静默回落到某一分支；
@@ -586,6 +696,9 @@ func (c *Config) normalize() error {
 // prompt.Degraded 中性兜底（issue #498：不再有随二进制分发的人设文本）。
 // passthrough 模式不加载文本（透传客户端原始 system，文本在降级时用 prompt.Degraded）。
 func (c *Config) normalizePrompt() error {
+	if err := c.Prompt.Models.Validate(); err != nil {
+		return err
+	}
 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
 	case "", "passthrough":
 		c.Prompt.Mode = "passthrough" // 缺省 passthrough：默认透传客户端原始 system

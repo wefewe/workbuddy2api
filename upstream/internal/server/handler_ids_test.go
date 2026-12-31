@@ -11,7 +11,7 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
-// TestChatRotationReusesConversationRequestID 轮转失败（全部账号 402）场景：
+// TestChatRotationReusesConversationRequestID 临时服务故障（全部 503）场景。
 // 所有出站请求（3 号各打一次）的 X-Conversation-Request-ID 必须相同（后台聚合
 // 主键），X-Conversation-ID 透传客户端原值，X-Root-Request-ID 跟随
 // conversationRequestID，消息级 ID 每次出站不同，链路族合法。
@@ -20,19 +20,19 @@ func TestChatRotationReusesConversationRequestID(t *testing.T) {
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			reqs = append(reqs, r.Header.Clone())
-			// 全部 402 余额不足 → 每号冷却换号，轮转后 503。
+			// 临时服务故障仍保留原有的重试预算。
 			return &http.Response{
-				StatusCode: 402,
+				StatusCode: 503,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"余额不足"}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"service temporarily unavailable"}`)),
 			}, nil
 		})},
 		ChatHTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			reqs = append(reqs, r.Header.Clone())
 			return &http.Response{
-				StatusCode: 402,
+				StatusCode: 503,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"余额不足"}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"service temporarily unavailable"}`)),
 			}, nil
 		})},
 		ChatBaseCN:    "https://fake.example",

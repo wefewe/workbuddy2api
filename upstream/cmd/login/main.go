@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,18 +74,12 @@ func commonHeaders(origin string) func(*http.Request) {
 	}
 }
 
-// apiEnvelope 上游 {code,msg,data} 业务信封（与 upstream doJSON 家族解析口径一致）。
-type apiEnvelope struct {
-	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
-	Data json.RawMessage `json:"data"`
-}
-
-// doJSON 与 upstream.doJSON 语义一致：{code,msg,data} 信封，code!=0 → error
+// OAuth replies may carry stale data alongside an HTTP or business error.
+// Never print a request URL, server-supplied message or response fragment.
 func doJSON(client *http.Client, method, fullURL string, headers func(*http.Request), body io.Reader) (json.RawMessage, int, error) {
 	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("invalid login endpoint")
 	}
 	if headers != nil {
 		headers(req)
@@ -92,30 +87,27 @@ func doJSON(client *http.Client, method, fullURL string, headers func(*http.Requ
 		// 缺省头：CN origin（与原 commonHeaders() 行为一致，零回归）
 		commonHeaders(originRefererCN)(req)
 	}
-	resp, err := client.Do(req)
+	req.Header.Set("Cache-Control", "no-store, no-cache")
+	safeClient := *client
+	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := safeClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("login service unavailable")
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		// 读失败 → 传输层错误：半截 body 不进 Unmarshal（避免误报 parse failed）。
-		return nil, resp.StatusCode, fmt.Errorf("read body: %w", err)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, fmt.Errorf("upstream HTTP %d", resp.StatusCode)
 	}
-	if resp.StatusCode >= 400 {
-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
+	if age := resp.Header.Get("Age"); age != "" && age != "0" {
+		return nil, resp.StatusCode, fmt.Errorf("cached login response")
 	}
-	if resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream redirect %d", resp.StatusCode)
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return nil, resp.StatusCode, fmt.Errorf("read body: incomplete or oversized login response")
 	}
-	var env apiEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("parse failed: %w", err)
-	}
-	if env.Code != 0 {
-		return nil, resp.StatusCode, fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
-	}
-	return env.Data, resp.StatusCode, nil
+	data, err := loginData(raw)
+	return data, resp.StatusCode, err
 }
 
 func fatal(format string, args ...any) {
@@ -124,8 +116,9 @@ func fatal(format string, args ...any) {
 }
 
 type loginState struct {
-	State string `json:"state"`
-	Realm string `json:"realm,omitempty"` // url 落盘时写回的 realm，poll 读回校验防混域
+	State       string `json:"state"`
+	Realm       string `json:"realm,omitempty"` // url 落盘时写回的 realm，poll 读回校验防混域
+	StartedAtNS int64  `json:"started_at_ns,omitempty"`
 }
 
 // realm 取值枚举（与 internal/auth 的 Realm() 归一化输出一致）。
@@ -200,7 +193,7 @@ func promptRealm(in io.Reader, out io.Writer) string {
 // state 无 realm（旧文件）放行；非空且不一致 → error。
 func validateRealmMatch(stateRealm, cliRealm string) error {
 	if stateRealm != "" && stateRealm != cliRealm {
-		return fmt.Errorf("realm mismatch: state file realm=%q, command --realm=%q（url 与 poll 需同一 realm）", stateRealm, cliRealm)
+		return fmt.Errorf("realm mismatch: url 与 poll 需同一 realm")
 	}
 	return nil
 }
@@ -209,100 +202,94 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 // state 落盘（带 realm），stdout 打印 authURL。out 接 stdout；stateFile 为落盘路径
 // （可注入临时文件便于测试）。空 realm 视为缺省（调用方已归一）。
 func runURL(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
+	started := time.Now().UnixNano()
 	headers := commonHeaders(origin)
 	data, _, err := doJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform=CLI", headers, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		fatal("auth state failed: %v", err)
 	}
-	var st struct {
-		State   string `json:"state"`
-		AuthURL string `json:"authUrl"`
+	fields, ok := loginObject(data)
+	state, validState := loginString(fields, "state")
+	authURL, validURL := loginString(fields, "authurl", "auth_url")
+	if !ok || !validState || !validURL || !validOpaque(state) || !trustedLoginURL(authURL, base, state) {
+		fatal("auth state: invalid state or authorization URL")
 	}
-	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
-		fatal("auth state: missing state or authUrl")
+	raw, _ := json.Marshal(loginState{State: state, Realm: realm, StartedAtNS: started})
+	if err := saveState(statePath, raw); err != nil {
+		fatal("could not save login state")
 	}
-	raw, _ := json.Marshal(loginState{State: st.State, Realm: realm})
-	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
-		fatal("write state: %v", err)
-	}
-	fmt.Fprintln(out, st.AuthURL)
+	fmt.Fprintln(out, authURL)
 }
 
 // runPoll 执行 poll 子命令：读 state 文件（realm 校验），向 upstreamBase 的 token 端点
 // GET 一次，成功再 GET login/account（带 Bearer），stdout 打印完整 token+account JSON。
 // statePath 可注入临时文件便于测试。
 func runPoll(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
-	raw, err := os.ReadFile(statePath)
+	ls, err := readState(statePath)
 	if err != nil {
-		fatal("read state: %v (先跑 login url)", err)
+		fatal("授权状态无效或已过期，请重新运行 login url")
 	}
-	var ls loginState
-	if err := json.Unmarshal(raw, &ls); err != nil {
-		fatal("parse state: %v", err)
-	}
-	// 防混域：state 落盘 realm 与命令行 --realm 不一致则拒绝（url 与 poll 必须同域）
 	if err := validateRealmMatch(ls.Realm, realm); err != nil {
 		fatal("%v", err)
 	}
+	query := url.Values{"state": {ls.State}}.Encode()
 	headers := commonHeaders(origin)
 	// handlePollLogin：auth/token 是权威登录状态端点，
 	// pending 时业务 code 非 0（"login ing"），完成时 code=0 + token bundle
-	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, headers, nil)
+	tokRaw, _, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?"+query, headers, nil)
 	if errTok != nil {
-		if status == 0 || status >= 500 {
-			fatal("token endpoint error: %v", errTok)
+		if errTok == errLoginPending {
+			fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
 		}
-		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
+		fatal("token endpoint error: %v", errTok)
 	}
-	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
-	}
-	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
-		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
-	}
-	// login/account 拿 uid/nickname（带 Bearer）
-	var acct struct {
-		UID          string `json:"uid"`
-		EnterpriseID string `json:"enterpriseId"`
-		Nickname     string `json:"nickname"`
+	tok, tokenUID, ok := parseLoginToken(tokRaw, ls.State)
+	if !ok || !loginRegionMatches(tokRaw, realm) {
+		fatal("登录凭证无效，请重新完成授权")
 	}
 	acctHeaders := func(r *http.Request) {
 		headers(r)
 		r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 	}
-	if acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+ls.State, acctHeaders, nil); errAcct == nil {
-		_ = json.Unmarshal(acctRaw, &acct)
+	acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?"+query, acctHeaders, nil)
+	if errAcct != nil {
+		fatal("account verification failed: %v", errAcct)
 	}
-	oraw, _ := json.Marshal(buildLoginOutput(tok, realm, acct))
-	fmt.Fprintln(out, string(oraw))
-	os.Remove(statePath)
+	acct, ok := parseLoginAccount(acctRaw, ls.State, tokenUID)
+	if !ok || !loginRegionMatches(acctRaw, realm) ||
+		(tok.EnterpriseID != nil && *tok.EnterpriseID != acct.EnterpriseID) {
+		fatal("账号回执无效或与登录凭证不匹配")
+	}
+	current, err := readState(statePath)
+	if err != nil || current != ls {
+		fatal("授权状态已变更，请重新登录")
+	}
+	if tok.ExpiresAt != 0 && tok.ExpiresAt <= time.Now().Unix() {
+		fatal("授权凭证已过期，请重新登录")
+	}
+	result := buildLoginOutput(tok, realm, acct)
+	result["started_at_ns"] = ls.StartedAtNS
+	if err := json.NewEncoder(out).Encode(result); err != nil {
+		fatal("无法输出登录结果，请重试")
+	}
+	_ = os.Remove(statePath)
 }
 
 // buildLoginOutput 组装 poll 输出的完整 JSON（login.sh 据此落盘 auth 文件）。
 // realm 永不空：显式 --realm 优先（ResolveRealm 处理），否则按上游返回的 domain 推断——
 // 保证登录落盘的 auth 文件恒带 realm 键。
-func buildLoginOutput(tok struct {
-	AccessToken  string `json:"accessToken"`
-	RefreshToken string `json:"refreshToken"`
-	ExpiresIn    int64  `json:"expiresIn"`
-	Domain       string `json:"domain"`
-}, realm string, acct struct {
-	UID          string `json:"uid"`
-	EnterpriseID string `json:"enterpriseId"`
-	Nickname     string `json:"nickname"`
-}) map[string]any {
+func buildLoginOutput(tok loginToken, realm string, acct loginAccount) map[string]any {
 	return map[string]any{
-		"access_token":  tok.AccessToken,
-		"refresh_token": tok.RefreshToken,
-		"expires_in":    tok.ExpiresIn,
-		"domain":        tok.Domain,
-		"realm":         auth2.ResolveRealm(realm, tok.Domain),
-		"uid":           acct.UID,
-		"enterprise_id": acct.EnterpriseID,
-		"nickname":      acct.Nickname,
+		"access_token":         tok.AccessToken,
+		"refresh_token":        tok.RefreshToken,
+		"expires_in":           max(int64(0), tok.ExpiresAt-time.Now().Unix()),
+		"expires_at":           tok.ExpiresAt,
+		"refresh_succeeded_at": tok.ReceivedAt,
+		"domain":               tok.Domain,
+		"realm":                auth2.ResolveRealm(realm, tok.Domain),
+		"uid":                  acct.UID,
+		"enterprise_id":        acct.EnterpriseID,
+		"nickname":             acct.Nickname,
 	}
 }
 
