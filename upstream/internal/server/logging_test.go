@@ -55,6 +55,24 @@ func TestChatStatsReaderTokensFromUsage(t *testing.T) {
 	}
 }
 
+func TestChatStatsReaderCompactDataAndError(t *testing.T) {
+	raw := "\uFEFFdata:{\"error\":null,\"usage\":{\"completion_tokens\":7,\"credit\":1}}\r\n\r\n" +
+		"data:{\"error\":{\"code\":12153},\"usage\":{\"completion_tokens\":999,\"credit\":99}}\r\n\r\n" +
+		"data:{\"code\":12153,\"usage\":{\"completion_tokens\":999,\"credit\":99}}\r\n\r\n" +
+		"data:[DONE]\r\n\r\n"
+	r := newChatStatsReaderSince(strings.NewReader(raw), time.Now().Add(-time.Second))
+	out, err := io.ReadAll(r)
+	if err != nil || string(out) != raw || r.TTFB() <= 0 {
+		t.Fatalf("stream altered: %q, %v, TTFB %v", out, err, r.TTFB())
+	}
+	if n, ok := r.Tokens(); !ok || n != 7 {
+		t.Fatalf("tokens = %d/%t", n, ok)
+	}
+	if n, ok := r.Credit(); !ok || n != 1 {
+		t.Fatalf("credit = %v/%t", n, ok)
+	}
+}
+
 func TestChatStatsReaderNoUsage(t *testing.T) {
 	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
 	r := newChatStatsReaderSince(strings.NewReader(sse), time.Now())
@@ -65,7 +83,7 @@ func TestChatStatsReaderNoUsage(t *testing.T) {
 }
 
 func TestChatStatsReaderLastFrameUsageWins(t *testing.T) {
-	sse := "data: {\"usage\":{\"completion_tokens\":5}}\n\n" +
+	sse := "data: {\"usage\":{\"completion_tokens\":5,\"credit\":1}}\n\n" +
 		"data: {\"usage\":{\"completion_tokens\":12}}\n\n" +
 		"data: [DONE]\n\n"
 	r := newChatStatsReaderSince(strings.NewReader(sse), time.Now())
@@ -73,6 +91,9 @@ func TestChatStatsReaderLastFrameUsageWins(t *testing.T) {
 	toks, ok := r.Tokens()
 	if !ok || toks != 12 {
 		t.Fatalf("tokens=%d ok=%v, want 12 (last frame wins)", toks, ok)
+	}
+	if credit, ok := r.Credit(); ok || credit != 0 {
+		t.Fatalf("last usage must not inherit older credit: %v/%v", credit, ok)
 	}
 }
 

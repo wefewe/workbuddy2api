@@ -1,6 +1,10 @@
 package pool
 
-import "time"
+import (
+	"time"
+
+	"workbuddy2api/internal/auth"
+)
 
 const (
 	RefreshRiskMinWait         = 5 * time.Minute
@@ -51,10 +55,20 @@ func (p *Pool) RiskPaused(uid string) bool {
 }
 
 func (p *Pool) PauseRefreshRateLimited(uid string, retryAfter time.Duration) bool {
+	return p.pauseRefreshRateLimited(uid, retryAfter, nil)
+}
+
+func (p *Pool) PauseRefreshRateLimitedFor(a *auth.Auth, retryAfter time.Duration) {
+	if a != nil {
+		p.pauseRefreshRateLimited(a.UID, retryAfter, a)
+	}
+}
+
+func (p *Pool) pauseRefreshRateLimited(uid string, retryAfter time.Duration, selected *auth.Auth) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[uid]
-	if e == nil {
+	if e == nil || (selected != nil && !e.a.SameRefreshSession(selected)) {
 		return false
 	}
 	p.noteRefreshRateLimitedLocked(e, retryAfter, time.Now())
@@ -83,27 +97,53 @@ func (p *Pool) noteRefreshRateLimitedLocked(e *entry, retryAfter time.Duration, 
 			risk.NeedsReview = true
 		}
 	}
-	until := now.Add(wait).Unix()
+	// 截止时间以整秒持久化，向上取整避免提前释放最后不足一秒的等待。
+	deadline := now.Add(wait)
+	until := deadline.Unix()
+	if deadline.Nanosecond() != 0 {
+		until++
+	}
 	if until > risk.Until {
 		risk.Until = until
 	}
 	risk.LastFailureAt = now.Unix()
-	risk.RetryAfterSec = int64(wait.Seconds())
+	risk.RetryAfterSec = int64((wait-1)/time.Second) + 1
 	p.dirty.Store(true)
 }
 
 // A successful retry resets the streak. An in-flight response cannot clear an
 // active pause or a manual-review escalation raised by another request.
 func (p *Pool) NoteRefreshSuccess(uid string) {
+	p.noteRefreshSuccess(uid, nil)
+}
+
+func (p *Pool) NoteRefreshSuccessFor(a *auth.Auth) {
+	if a != nil {
+		p.noteRefreshSuccess(a.UID, a)
+	}
+}
+
+func (p *Pool) noteRefreshSuccess(uid string, selected *auth.Auth) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.byUID[uid]
-	if e == nil || e.refreshRisk == nil || e.refreshRiskActive(time.Now()) {
+	e := p.selectedLocked(uid, selected)
+	if e == nil {
 		return
 	}
-	e.refreshRisk.Until = 0
-	e.refreshRisk.Failures = 0
-	p.dirty.Store(true)
+	now := time.Now()
+	p.observeRefreshLocked(e, e.observeSession(e.a), now)
+	if e.disabled || e.refreshRiskActive(now) {
+		return
+	}
+	if e.sessionDeadFails != 0 {
+		e.resetSessionFailures()
+		p.dirty.Store(true)
+	}
+	if e.refreshRisk != nil && (e.refreshRisk.Until != 0 || e.refreshRisk.Failures != 0) {
+		e.refreshRisk.Until = 0
+		e.refreshRisk.Failures = 0
+		p.dirty.Store(true)
+	}
 }
 
 // ClearRefreshRisk is an explicit admin action, orthogonal to enable/revive.

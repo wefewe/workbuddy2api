@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -45,6 +44,8 @@ type AgentToolSearchResult struct {
 // AgentToolSearchResponse agenttool/v1/search 响应信封（原样透传给客户端，
 // 网关不做 filterUnsafeResults —— 客户端过滤与否由调用方决定）。
 type AgentToolSearchResponse struct {
+	// Quota metadata for the gateway. Never serialize it into successful results.
+	RetryAfter     time.Duration           `json:"-"`
 	Code           int                     `json:"code"`
 	Msg            string                  `json:"msg"`
 	Results        []AgentToolSearchResult `json:"results"`
@@ -71,7 +72,7 @@ func (c *Client) agentToolSearchBase(a *auth.Auth) string {
 	if c.AgentToolBaseOverride != "" {
 		return c.AgentToolBaseOverride
 	}
-	if a != nil && a.IsGlobal() {
+	if a != nil && a.NativeRealm() == "global" {
 		return AgentToolBaseGlobal
 	}
 	return AgentToolBaseCN
@@ -107,7 +108,7 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentToolSearchBase(a)+AgentToolSearchPath, bytes.NewReader(body))
 	if err != nil {
-		return nil, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: "build search request: " + err.Error()}
+		return nil, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: "could not build search request"}
 	}
 
 	// 官方指纹头组（与 chat/billing 同管线，见 headers.go 注释）。
@@ -143,42 +144,61 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
 
 	client, cerr := c.clientFor(a, false) // 非 chat：走账号代理出口 + 120s client 兜底超时
 	if cerr != nil {
-		return nil, wrapTransport(a, cerr)
+		if authError(cerr) {
+			return nil, cerr
+		}
+		return nil, searchTransportError()
 	}
-	resp, err := client.Do(httpReq)
+	resp, err := credentialClient(client).Do(httpReq)
 	if err != nil {
-		return nil, wrapTransport(a, err)
+		return nil, searchTransportError()
 	}
 	defer resp.Body.Close()
+	if ue := redirectError(resp.StatusCode); ue != nil {
+		return nil, ue
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, wrapTransport(a, fmt.Errorf("read search body: %w", err))
-	}
-
-	// 非成功状态：走统一分类（与 doJSON 同口径），调用方按 Kind 处置。
-	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
-		if kind == ErrNone {
-			kind = ErrClient
+		if ue := incompleteRejection(resp); ue != nil {
+			return nil, ue
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, searchTransportError()
 	}
 
-	var out AgentToolSearchResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, &Error{Kind: ErrServer, Status: resp.StatusCode, Msg: "search response parse failed: " + truncate(string(raw), 160)}
+	// 15001 is the search API's own quota response, handled by the caller.
+	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		if resp.StatusCode >= 400 || ue.Code != "15001" || IsAuthFailure(ue.Kind) {
+			return nil, ue
+		}
+		// Numeric, quoted and nested business codes have identical semantics.
+		// An error envelope must never decode as a successful empty search.
+		out := AgentToolSearchResponse{Code: 15001, RetryAfter: ue.RetryAfter}
+		if SafeErrorBody(string(raw)) == string(raw) {
+			var quota struct {
+				Msg string `json:"msg"`
+			}
+			if json.Unmarshal(raw, &quota) == nil {
+				out.Msg = quota.Msg
+			}
+		}
+		return &out, nil
 	}
-	return &out, nil
+
+	// HTTPError has already rejected nonzero codes. Accept a normal empty
+	// result list or a success code but never count null/{} as a success.
+	var out struct {
+		AgentToolSearchResponse
+		Code *json.RawMessage `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || (out.Code == nil && out.Results == nil) {
+		return nil, &Error{Kind: ErrServer, Status: resp.StatusCode, Msg: "search response parse failed"}
+	}
+	return &out.AgentToolSearchResponse, nil
 }
 
-// wrapTransport 把传输层错误包成 *Error（Kind=ErrServer 语义），日志带账号标签。
-func wrapTransport(a *auth.Auth, err error) *Error {
-	label := ""
-	if a != nil {
-		label = a.UID
-	}
-	_ = label // upstream client 已在更深处打日志；此处只包错误
-	return &Error{Kind: ErrServer, Status: 0, Msg: truncate(err.Error(), 200)}
+// The transport error may include a proxy URI or request credentials.
+func searchTransportError() *Error {
+	return &Error{Kind: ErrServer, Msg: "could not reach the search service"}
 }
 
 // agenttool 域常量（CLI product.json endpoint，两版 app 各自的域）。

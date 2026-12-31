@@ -46,7 +46,9 @@ func newFakeUpstreamHeaders(t *testing.T, behavior func(authz string) (status in
 // 抖动后界 [45s,75s]），**不 Disable**、不喂熔断（ErrServer 才喂 NoteError）。
 // 修复前该形态落 ErrClient → applyErrorPolicy default 只换号不罚。
 func TestChatWaf403SoftCoolsWithoutDisable(t *testing.T) {
+	calls := 0
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
 		if authz == "Bearer at-bad" {
 			return 403, "", false // WAF 拦截：空 body
 		}
@@ -61,8 +63,8 @@ func TestChatWaf403SoftCoolsWithoutDisable(t *testing.T) {
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after rotate to good)", rec.Code, rec.Body)
+	if rec.Code != 503 || calls != 1 || !strings.Contains(rec.Body.String(), "waf_blocked") {
+		t.Fatalf("WAF denial must stop dispatch: code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
 	}
 	st, _ := p.Status("bad")
 	if !st.Cooling || st.CoolKind != "soft_rate" {
@@ -269,13 +271,13 @@ func TestChatWafProbeNoEscalation(t *testing.T) {
 }
 
 // TestRotateBackoffRealDelay 轮转退避真实生效（任务书 P0-2 验收点）：
-// 首个号 WAF 403 后，换 good 号前有可观测的退避间隔（测试态 base=0 被恢复为
+// 首次上游 503 后，下一次请求前有可观测的退避间隔（测试态 base=0 被恢复为
 // 短基数 30ms，抖动界 [22.5ms, 37.5ms]，断言总耗时 ≥ 20ms 且不超界太多）。
 func TestRotateBackoffRealDelay(t *testing.T) {
 	withRotateBackoff(t, 30*time.Millisecond)
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		if authz == "Bearer at-bad" {
-			return 403, "", false
+			return 503, "", false
 		}
 		return 200, sseOK, true
 	})
@@ -311,7 +313,7 @@ func TestRotateBackoffContextCancel(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls++
 		if authz == "Bearer at-bad" {
-			return 403, "", false
+			return 503, "", false
 		}
 		return 200, sseOK, true
 	})
@@ -327,7 +329,7 @@ func TestRotateBackoffContextCancel(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
 	req = req.WithContext(ctx)
 	go func() {
-		time.Sleep(50 * time.Millisecond) // 首号 403 后、退避睡满前取消
+		time.Sleep(50 * time.Millisecond) // 首次 503 后、退避睡满前取消
 		cancel()
 	}()
 	start := time.Now()
