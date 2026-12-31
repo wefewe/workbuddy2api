@@ -46,9 +46,6 @@ func (s *rewardStub) handler() http.Handler {
 				return
 			}
 			fmt.Fprintf(w, `{"code":0,"data":{"streak":{"days":%d},"redemption_status":{"tier_7d_status":"available","tier_14d_status":"available","tier_28d_status":"available","remaining_days":%d,"tiers":[{"tier":"7d","days":7,"credit":0,"energy":2,"cards":1,"chances":1},{"tier":"14d","days":14,"credit":50,"energy":3,"cards":1,"chances":1},{"tier":"28d","days":28,"credit":150,"energy":5,"cards":1,"chances":1}]}}}`, s.days, s.days)
-		case "/activity/growth/buddy/info":
-			// runActivity 里 travelAdoptForce 会查有无猫：已有猫 → 跳过领养，不干扰链。
-			w.Write([]byte(`{"code":0,"data":{"buddy":{"id":1,"name":"档案喵"}}}`))
 		case "/activity/growth/redeem":
 			s.redeemCalls.Add(1)
 			switch s.redeem {
@@ -262,7 +259,7 @@ func TestClaimGrowthRewardsSkipsGlobal(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, GlobalEnabled: true}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 1})
 
 	s.claimGrowthRewards(p.AuthByUID("g1"))

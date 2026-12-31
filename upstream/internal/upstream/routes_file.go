@@ -3,6 +3,7 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,53 @@ import (
 
 // defaultConfigPath 容器内默认配置位置（与 docker-compose 的 -config 入参一致）。
 const defaultConfigPath = "/app/conf/config.json"
+
+// ProxyTable 解码面板的地址字符串和 {url, weight, enabled} 对象。
+// 权重只供面板分配使用。停用的线路从可用表中移除，已绑定账号明确报错。
+type ProxyTable map[string]string
+
+func (t *ProxyTable) UnmarshalJSON(raw []byte) error {
+	var table map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &table); err != nil {
+		return err
+	}
+	out := make(ProxyTable, len(table))
+	for name, value := range table {
+		var addr string
+		if err := json.Unmarshal(value, &addr); err != nil {
+			var obj struct {
+				URL     string          `json:"url"`
+				Enabled json.RawMessage `json:"enabled"`
+			}
+			if err := json.Unmarshal(value, &obj); err != nil {
+				return fmt.Errorf("proxies[%s]: 需要地址字符串或包含 url 的对象", name)
+			}
+			switch string(obj.Enabled) {
+			case "", "true":
+				addr = obj.URL
+			case "false":
+				continue
+			default:
+				return fmt.Errorf("proxies[%s]: enabled 必须是布尔值", name)
+			}
+		}
+		if addr = strings.TrimSpace(addr); addr != "" && !panelProxyTemplate(addr) {
+			out[name] = addr
+		}
+	}
+	*t = out
+	return nil
+}
+
+// 旧版用户名中的 {account} 仅面板能展开。Go 端不可把它当作真实凭据，
+// 也不能让一条模板线路阻断其余配置。仅为识别转义花括号，绝不改写原地址。
+func panelProxyTemplate(addr string) bool {
+	if !strings.ContainsAny(addr, "{%") {
+		return false
+	}
+	u, err := url.Parse(strings.ReplaceAll(addr, "{account}", "%7Baccount%7D"))
+	return err == nil && u.User != nil && strings.Contains(u.User.Username(), "{account}")
+}
 
 // ConfigPathFromEnv 返回独立二进制应读取的 config.json 路径（不保证文件存在）。
 //
@@ -51,7 +99,7 @@ func LoadRoutesFromFile(path string) ([]string, error) {
 		return nil, fmt.Errorf("读取配置 %s: %w", path, err)
 	}
 	var doc struct {
-		Proxies map[string]string `json:"proxies"`
+		Proxies ProxyTable `json:"proxies"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("解析配置 %s: %w", path, err)
@@ -75,7 +123,7 @@ func LoadRoutesAndLog(logf func(string, ...any)) []string {
 	case err != nil:
 		logf("出口线路未加载：%v（绑了线路的账号会显式报错，未绑的走默认出口）", err)
 	case len(names) == 0:
-		logf("出口线路：config.json 未配置 proxies 段，全部账号走默认出口")
+		logf("出口线路：没有已启用的线路，显式绑定线路的账号会报错")
 	default:
 		logf("出口线路已加载：%d 条（%s）", len(names), strings.Join(names, ", "))
 	}
