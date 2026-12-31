@@ -35,7 +35,7 @@ class LighthouseTest(unittest.TestCase):
             'data: {"id":"%s","choices":[]}\n' % rid,
             'data: [DONE]\n',
         ])
-        with mock.patch.object(runner.urllib.request, 'urlopen', return_value=resp):
+        with mock.patch.object(runner.tc, 'open_task_request', return_value=resp):
             conv, got, err = runner._lighthouse_real_chat({'uid': 'u1', 'token': 't'}, 'ex_1')
         self.assertEqual(got, rid)
         self.assertEqual(err, '')
@@ -43,7 +43,7 @@ class LighthouseTest(unittest.TestCase):
 
     def test_real_chat_rejects_client_made_id(self) -> None:
         resp = _Resp(['data: {"id":"wb-run-123","choices":[]}\n', 'data: [DONE]\n'])
-        with mock.patch.object(runner.urllib.request, 'urlopen', return_value=resp):
+        with mock.patch.object(runner.tc, 'open_task_request', return_value=resp):
             _, got, err = runner._lighthouse_real_chat({'uid': 'u1', 'token': 't'}, 'ex_1')
         self.assertEqual(got, '')
         self.assertIn('requestId', err)
