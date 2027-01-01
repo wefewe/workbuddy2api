@@ -11,6 +11,28 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
+func TestSigninCurrentTracksFirstReadAndChanges(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "workbuddy-one.json")
+	raw := []byte(`{"uid":"one","accessToken":"at","refreshToken":"rt","realm":"cn","expiresAt":9999999999}`)
+	if err := os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = file
+	if !signinCurrent(a) || !signinCurrent(a) {
+		t.Fatal("initial file rejected")
+	}
+	if err := os.WriteFile(file, []byte(`{"uid":"one","accessToken":"new","refreshToken":"new"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if signinCurrent(a) {
+		t.Fatal("replaced file accepted")
+	}
+}
+
 // TestIsAlready 幂等码识别：today-already / 未开启 / 已过期 / inactive 类
 // 业务错误应判为"幂等/不适用"（不是 FAIL），对 global 账号是手跑 signin 的兜底。
 func TestIsAlready(t *testing.T) {
@@ -92,6 +114,7 @@ func TestCheckinStatusOf(t *testing.T) {
 		want string
 	}{
 		{name: "ok", err: nil, want: "OK"},
+		{name: "status unavailable", err: errors.Join(upstream.ErrCheckinStatus, errors.New("活动未开放")), want: "FAIL"},
 		{name: "already 10001", err: &upstream.Error{Kind: upstream.ErrClient, Status: 409, Msg: "code=10001 msg=今天已签到"}, want: "ALREADY"},
 		{name: "already 14001", err: &upstream.Error{Kind: upstream.ErrClient, Status: 409, Msg: "code=14001 msg=今天已签到"}, want: "ALREADY"},
 		{name: "generic fail", err: &upstream.Error{Kind: upstream.ErrServer, Status: 500, Msg: "boom"}, want: "FAIL"},

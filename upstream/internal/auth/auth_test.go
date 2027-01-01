@@ -185,8 +185,8 @@ func TestLoadDirBackfillsRealm(t *testing.T) {
 	}
 }
 
-// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件 backfill 落盘失败（tmp 预置目录
-// 使 WriteFile 失败）不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
+// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件在读取后被停用，backfill
+// 落盘失败不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
 // （历史纯 CN auth 目录一次性迁移时，个别文件不可写不应让整个服务起不来。）
 func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	t.Parallel()
@@ -195,21 +195,26 @@ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-g1.json"), []byte(good), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 预置同名 .tmp 目录 → SaveAtomic 的 os.WriteFile(".tmp") 报 is a directory。
-	if err := os.Mkdir(filepath.Join(dir, "workbuddy-c1.json.tmp"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	bad := `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1},"account":{"uid":"c1"}}`
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-c1.json"), []byte(bad), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	list, err := LoadDir(dir)
+	list, err := LoadDirWithReader(dir, func(path string) ([]byte, error) {
+		raw, err := ReadAuthFile(path)
+		if err == nil && filepath.Base(path) == "workbuddy-c1.json" {
+			err = os.Rename(path, path+".disabled")
+		}
+		return raw, err
+	})
 	if err != nil {
 		t.Fatalf("load err=%v want nil (write failure must not block startup)", err)
 	}
-	if len(list) != 2 {
-		t.Fatalf("want 2 accounts loaded, got %d", len(list))
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-c1.json")); !os.IsNotExist(err) {
+		t.Fatalf("backfill recreated a disabled account: %v", err)
+	}
+	if len(list) != 1 || list[0].UID != "g1" {
+		t.Fatalf("only the still-enabled account should load, got %d", len(list))
 	}
 	// 好文件迁移成功
 	raw, _ := os.ReadFile(filepath.Join(dir, "workbuddy-g1.json"))

@@ -13,7 +13,7 @@ import (
 // mkDetailedResp 构造带 CycleEndTime 的 get-user-resource 响应（R-A/R-B 实测上游
 // 不下发 PackageEndTime，到期时间真实字段是 CycleEndTime）。
 func mkDetailedResp(accounts string) *http.Response {
-	body := `{"code":0,"data":{"Response":{"Data":{"TotalCount":1,"Accounts":[` + accounts + `]}}}}`
+	body := `{"code":0,"data":{"Response":{"Data":{"Accounts":[` + accounts + `]}}}}`
 	return &http.Response{
 		StatusCode: 200,
 		Body:       io.NopCloser(bytes.NewReader([]byte(body))),

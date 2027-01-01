@@ -967,8 +967,8 @@ func TestStreamMidStreamErrorFramePassthrough(t *testing.T) {
 		"data: [DONE]\n\n"
 
 	rec := httptest.NewRecorder()
-	if err := Stream(rec, strings.NewReader(raw)); err != nil {
-		t.Fatal(err)
+	if ue := requireSSEError(t, Stream(rec, strings.NewReader(raw))); ue.Kind != ErrSoftRate {
+		t.Fatalf("kind = %s", ue.Kind)
 	}
 	body := rec.Body.String()
 	// 错误帧原文存续：message/code/requestId 都在。

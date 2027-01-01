@@ -121,8 +121,8 @@ func TestKeepaliveRateLimitDoesNotCountSessionDead(t *testing.T) {
 	if st.Disabled {
 		t.Fatalf("429 不该累计 session_dead（%d 轮后账号被禁用）", pool.SessionDeadThreshold())
 	}
-	if got, want := calls.Load(), int32(pool.SessionDeadThreshold()); got != want {
-		t.Fatalf("每轮都应尝试刷新：实际 %d 次，期望 %d 次", got, want)
+	if got := calls.Load(); got != 1 || st.AuthFailures != 0 {
+		t.Fatalf("429 等待期间不能重复续期或增加会话失败：calls=%d failures=%d", got, st.AuthFailures)
 	}
 }
 

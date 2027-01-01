@@ -35,8 +35,7 @@
     chat_5               chat_request_send                  5  （5 条独立 conversation）
     Model_chat_GLM5.2    chat_request_send(glm-5.2)         1
     black_cat            chat_request_send(glm-5.2)         3  （★夜猫窗口 23-08 CST，窗口内最多补 1 次）
-  领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）：
-    first_buddy         领养第一只 Buddy                       1  （+300c+8e，buddy/first 直给积分）
+  first_buddy 的协议确认和领养仅限本人在官方服务完成。
   桌面指纹事件链（fork autotask.go 实测吸收：POST {chat}/v2/report + desktopFingerprint 注入）：
     RichMeow_Chat       桌面对话链 6 连事件组                   1  （agent_task_created→…→chat_request_response）
     Buddy_App/_QQ       buddyapp 五连（discover→…→bind_skip）  1  （application_id: open-platform search）
@@ -71,9 +70,7 @@
 领奖端点（M15 突破，勿用旧端点）
   POST {chat}/activity/growth/tasks/{task_code}/claim   —— 路径含 task_code、无 body（M15 实测）。
   旧 /v2/activity/growth/tasks/reward/claim 是 404 错端点。
-  chat 域 400 时自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
-  带 Origin/Referer/x-client-platform: web 头（fork ClaimReward 同款，web_claim_fallback）。
-  accept: POST {chat}/activity/growth/tasks/accept  body {"task_codes":[...]}（复数数组）。
+  领奖失败后不切换域名重发。accept: POST {chat}/v2/activity/growth/tasks/accept。
 
 来源：scripts/task_*.py 实测沉淀 + 各里程碑报告（M1-M15）+ 参考实现。
 linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go 三账号实测）。
@@ -83,14 +80,14 @@ linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go �
 注意
   - 不修改 task_common.py（保持纯 HTTP 工具层）；本次映射逻辑全部留在本文件。
   - claim 用真实端点验证过幂等：已领任务返回 already_claimed，不重复入账。
-  - first_buddy 走领养链路：report（前置解锁）→ agreement → buddy/first；buddy/first
-    直接发 +300c+8e，任务变 completed 后再 claim（已是 already_claimed，幂等）。
   - richmeow/buddy 走 chat 域 /v2/report + 桌面指纹（ideName=WorkBuddy/extName=workbuddy-desktop，
     machineId/sessionId 由 uid+盐 md5 稳定派生，勿每次随机）；library 走 web 域 web 指纹。
   - 日志前缀 [task_runner]，行为 action ∈ query/accept/report/claim，汇总行 task_runner done: ...
 """
 import sys, os, json, time, argparse, glob, re, urllib.request, urllib.error
 import urllib.parse
+
+WB_ACTIVITY_API = 2
 
 # Windows 中文区域的 stdout 默认按 ANSI 代码页（cp936）编码：账号昵称里带 emoji
 # （🏅）时，打印昵称的那一行会抛 UnicodeEncodeError，整个脚本就死在那儿
@@ -140,6 +137,10 @@ _TRUSTED_JUMP_HOST_SUFFIXES = ("workbuddy.cn", "codebuddy.cn", "tencent.com")
 #   manual  —— 必须真人完成（微信关注 / 学生认证）
 #   capture —— 参数或接口尚未在本仓验证：不盲发请求，等抓包确认
 UNSUPPORTED_TASKS = {
+    "first_buddy": {
+        "reason_kind": "manual",
+        "reason": "需人工完成，请在官方服务中自行确认协议并领养 Buddy",
+    },
     "wb_wechat_oa_subscribe_task": {
         "reason_kind": "manual",
         "reason": "需人工完成：在微信内关注公众号（真人扫码，关注满 24h 才计）",
@@ -194,8 +195,6 @@ MAPPING = {
     "Model_chat_GLM5.2":      {"kind": "glmchat",    "target": 1, "src": "无(glm-5.2)"},
     # 特殊：时段敏感（夜猫窗口 23-08 CST），窗口内最多补 1 次
     "black_cat":              {"kind": "cat",        "target": 3, "src": "无(glm-5.2 夜猫)"},
-    # 领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）
-    "first_buddy":            {"kind": "buddyfirst", "target": 1, "src": "无(report→agreement→first)"},
     # 桌面指纹 6 连对话事件链（fork DesktopChatSequence，三账号实测点亮）
     "RichMeow_Chat":          {"kind": "richmeow",   "target": 1, "src": "无(桌面指纹对话链)"},
     # web 域 web_element_click（fork ReportWebEvent，三账号实测点亮）
@@ -436,21 +435,6 @@ def _web_event_headers(auth, page_url):
     }
 
 
-def _web_claim_headers(auth):
-    """web 域领奖头（fork ClaimReward 同款，web_claim_fallback 用）。"""
-    return {
-        "Authorization": "Bearer " + auth["token"],
-        "Accept": "application/json, text/plain, */*",
-        "Content-Type": "application/json",
-        "Origin": WEB_BASE,
-        "Referer": f"{WEB_BASE}/profile/growth-center",
-        "x-client-platform": "web",
-        "User-Agent": WEB_UA,
-        "X-User-Id": auth["uid"],
-        "X-Domain": WEB_BASE,
-    }
-
-
 # --------------------------------------------------------------------------
 # 对象 id 来源（只读 fetch；均返回 [(id, meta_dict), ...] 有序去重列表）
 # --------------------------------------------------------------------------
@@ -557,7 +541,7 @@ def _fetch_market_experts(auth, team_only=False, keyword=None):
     # M4 实测 COS 有 52 个 team，作为 team_only 的主/补来源；普通专家用市场 ex_ id。
     try:
         req = urllib.request.Request(COS_EXPERT_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as rr:
+        with tc.open_task_request(req, timeout=20, auth=auth) as rr:
             data = json.loads(rr.read().decode("utf-8", "replace"))
         seen = {i for i, _ in out}
         for e in (data.get("experts") or []):
@@ -670,12 +654,12 @@ def _create_skill_share_channel(auth, skill):
         st, r = tc.do_post(auth, SKILL_SHARE_BASE, SKILL_SHARE_CHANNEL_PATH, body,
                            headers=headers)
     except Exception as ex:
-        return {"ok": False, "status": -1, "msg": repr(ex)[:160]}
+        return {"ok": False, "status": -1, "msg": type(ex).__name__}
     code = r.get("code") if isinstance(r, dict) else None
-    if st != 200 or code not in (0, 200, "0", "200"):
-        msg = r.get("msg") if isinstance(r, dict) else ""
-        return {"ok": False, "status": st, "code": code, "msg": str(msg or "")[:160]}
-    data = r.get("data") or {}
+    if (st != 200 or type(code) not in (int, str) or code not in (0, 200, "0", "200")
+            or not isinstance(r.get("data"), dict)):
+        return {"ok": False, "status": st, "msg": "服务端未确认创建成功"}
+    data = r["data"]
     channel_id = str(data.get("channel_id") or "").strip()
     share_code = str(data.get("share_code") or "").strip()
     link = ""
@@ -713,7 +697,7 @@ def _fetch_playbook_cases():
     try:
         req = urllib.request.Request(f"{PLAYBOOK_BASE}/registry.json",
                                      headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with tc.open_task_request(req, timeout=20) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
         for c in (data.get("cases") or []):
             if c.get("id"):
@@ -835,9 +819,9 @@ def ids_for(spec, auth, need, offset=0):
     if kind == "miniexpert":
         # 专家 id 取自小程序自身的专家市场端点（mp 口径，与 school 段的 school 分类不同源）
         return _dedup_slice(_fetch_market_experts(auth), offset, need)
-    if kind in ("buddy5", "library", "buddyfirst", "minichat", "schoolseason",
+    if kind in ("buddy5", "library", "minichat", "schoolseason",
                 "miniautomation", "miniglmchat"):
-        # history/current 不是顺序语义：buddy5/library/buddyfirst 是固定事件组按需补 1 次（offset 无意义）
+        # history/current 不是顺序语义，固定事件组无需 offset
         return [("", {}) for _ in range(need)]
     if kind == "school":
         # school 任务的进度语义同上（每次事件独立 +1，无对象 id）；school 域进度不在 growth 任务里
@@ -960,7 +944,7 @@ def _lighthouse_real_chat(auth, expert_id):
         tc.chat_base(auth) + tc.PATH_CHAT,
         data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with tc.open_task_request(req, timeout=90, auth=auth) as resp:
             if resp.status != 200:
                 return conv, "", f"chat http {resp.status}"
             for raw in resp:
@@ -979,9 +963,12 @@ def _lighthouse_real_chat(auth, expert_id):
                     return conv, rid, ""
             return conv, "", "SSE 中未找到服务端 requestId"
     except urllib.error.HTTPError as exc:
+        exc.close()
         return conv, "", f"chat http {exc.code}"
-    except Exception as exc:  # noqa: BLE001 —— 网络/解析失败统一交给调用方记日志
-        return conv, "", repr(exc)[:200]
+    except tc.TaskStopped:
+        raise
+    except Exception as exc:
+        return conv, "", type(exc).__name__
 
 
 def desktop_expert_summon_sequence(expert):
@@ -1324,61 +1311,31 @@ def build_event(auth, kind, obj_id, meta, idx):
 
 # --------------------------------------------------------------------------
 # 领奖（M15 真实端点：POST {chat}/activity/growth/tasks/{code}/claim，无 body）
-# 400 自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
-# 带 Origin/Referer/x-client-platform: web（fork ClaimReward 同款，web_claim_fallback）。
 # --------------------------------------------------------------------------
-def _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=False):
-    """解析 claim 响应信封；业务判定成功/已领/失败。via_web 仅用于日志标注。"""
-    tag = " web" if via_web else ""
-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
-        msg = r.get("msg") if isinstance(r, dict) else r
-        print(f"[task_runner] {uid8} {code}: claim{tag} {st} {msg} -> ERR")
+def claim_one(auth, code, uid8, stats, gap, mp=False):
+    """仅对已完成任务领取一次，不切换域名重发。"""
+    st, r = tc.claim_reward(auth, code, headers=MP_PLATFORM_HEADER if mp else None)
+    data = r.get("data") if isinstance(r, dict) else None
+    if (st != 200 or not isinstance(data, dict) or not tc.success(r)
+            or not any(key in data for key in ("credit", "energy", "already_claimed"))
+            or type(data.get("already_claimed", False)) is not bool
+            or any(type(data.get(k, 0)) is not int or data.get(k, 0) < 0 for k in ("credit", "energy"))):
+        print(f"[task_runner] {uid8} {code}: claim {st} -> ERR，未确认入账")
         stats["fail"] += 1
         return 0
-    data = r.get("data") or {}
-    credit = data.get("credit") or 0
-    energy = data.get("energy") or 0
+    credit = data.get("credit", 0)
+    energy = data.get("energy", 0)
     if data.get("already_claimed"):
-        print(f"[task_runner] {uid8} {code}: claim{tag} 200 already_claimed(credit=+{credit} energy=+{energy})")
+        print(f"[task_runner] {uid8} {code}: claim 200 already_claimed(credit=+{credit} energy=+{energy})")
         stats["already"] += 1
         time.sleep(gap)
         return 2
-    print(f"[task_runner] {uid8} {code}: claim{tag} 200 ok(credit=+{credit} energy=+{energy})")
+    print(f"[task_runner] {uid8} {code}: claim 200 ok(credit=+{credit} energy=+{energy})")
     stats["ok"] += 1
     stats["credit"] += credit
     stats["energy"] += energy
     time.sleep(gap)
     return 1
-
-
-def _claim_via_web(auth, code, uid8, stats, gap):
-    """web 域领奖（fork ClaimReward 同款头：Origin/Referer/x-client-platform: web）。"""
-    st, r = tc.do_post(auth, WEB_BASE,
-                       f"/activity/growth/tasks/{code}/claim", None,
-                       headers=_web_claim_headers(auth))
-    return _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=True)
-
-
-def claim_one(auth, code, uid8, stats, gap, mp=False):
-    """领单个任务。返回 1=新入账 2=already_claimed 0=失败。
-
-    chat 域（M15 实测成功）先行；400 则自动降级 web 域带完整头（web_claim_fallback）。
-    幂等语义保持：already_claimed 不算失败（返回 2）。
-    mp=True 时带 X-Client-Platform: miniprogram（小程序限定任务 claim 必需）。
-    """
-    st, r = tc.do_post(auth, tc.chat_base(auth),
-                       f"/activity/growth/tasks/{code}/claim", None,
-                       headers=MP_PLATFORM_HEADER if mp else None)
-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
-        msg = r.get("msg") if isinstance(r, dict) else r
-        # 400 降级到 web 域（fork 实测 Web 成长中心端点）：chat 域路径对部分任务 400
-        if st == 400:
-            print(f"[task_runner] {uid8} {code}: claim 400 {msg} -> 降级 web 域")
-            return _claim_via_web(auth, code, uid8, stats, gap)
-        print(f"[task_runner] {uid8} {code}: claim {st} {msg} -> ERR")
-        stats["fail"] += 1
-        return 0
-    return _claim_parse(auth, code, uid8, stats, gap, st, r)
 
 
 # --------------------------------------------------------------------------
@@ -1407,12 +1364,16 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
     """
     def refetch():
         try:
-            ts, _ = school_fetch_tasks(auth)
-            return _school_find(ts, code)
+            ts, in_period = school_fetch_tasks(auth)
+            return _school_find(ts, code) if in_period is True else None
         except Exception:
             return None
 
-    status = (t.get("status") or "?").lower()
+    status = school.task_state(t)
+    if not status:
+        print(f"[task_runner] {uid8} {code}: 校园任务状态未知，跳过")
+        stats["skip"] += 1
+        return
     cur = t.get("progress") or 0
     target = t.get("target_count") or 1
     reward = t.get("reward_credit") or 0
@@ -1474,12 +1435,13 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
         except Exception as e:
             print(f"[task_runner] {uid8} {code}: report 失败 #{ri + 1}: {e}")
             stats["fail"] += 1
-            break
+            return
         time.sleep(opts.gap)
         t2 = refetch()
-        if t2 is None:
-            continue
-        after = (t2.get("status") or "?").lower()
+        after = school.task_state(t2)
+        if not after:
+            stats["skip"] += 1
+            return
         after_prog = t2.get("progress") or 0
         if after_prog > cur:
             cur, progressed = after_prog, True
@@ -1487,14 +1449,17 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
             break
 
     # 3) 回读 + claim（school 域端点，发抽奖机会/积分）
-    t2 = refetch() or t
-    after = (t2.get("status") or "?").lower()
+    t2 = refetch()
+    after = school.task_state(t2)
+    if not after:
+        stats["skip"] += 1
+        return
     after_prog = t2.get("progress") or 0
     if after == "claimed":
         print(f"[task_runner] {uid8} {code}: {status}/{cur} -> claimed（本轮已入账）")
         stats["already"] += 1
         return
-    if after == "completed" or after_prog >= target:
+    if after == "completed":
         print(f"[task_runner] {uid8} {code}: {status} -> {after}/{after_prog}（点亮）")
         try:
             stc, rc = school.post_claim(auth["token"], code)
@@ -1522,7 +1487,7 @@ def process_school_tasks(auth, opts, stats, uid8):
         print(f"[task_runner] {uid8} school/tasks 拉取失败: {e}")
         stats["fail"] += 1
         return
-    if not in_period:
+    if in_period is not True:
         print(f"[task_runner] {uid8} school 活动非进行期（in_period=false），school 段跳过")
         return
     print(f"[task_runner] {uid8} school/tasks in_period={in_period} tasks={len(tasks)}")
@@ -1540,11 +1505,7 @@ def process_school_tasks(auth, opts, stats, uid8):
 # --------------------------------------------------------------------------
 def _mp_list_tasks(auth):
     """带 X-Client-Platform: miniprogram 拉任务列表（小程序限定任务仅在该口径下发）。"""
-    st, r = tc.do_get(auth, tc.chat_base(auth), tc.PATH_LIST_TASKS,
-                      headers=MP_PLATFORM_HEADER)
-    if st != 200 or not isinstance(r, dict):
-        raise RuntimeError(f"mp list_tasks http={st}")
-    return (r.get("data") or {}).get("tasks") or []
+    return tc.list_tasks(auth, headers=MP_PLATFORM_HEADER)
 
 
 def _mp_task_status(auth, code):
@@ -1577,7 +1538,10 @@ def process_minichat_task(auth, code, opts, stats, uid8):
         stats["skip"] += 1
         return
 
-    ast = t.get("accept_status")
+    ast = task_state(t)
+    if not ast:
+        stats["skip"] += 1
+        return
     prog = t.get("progress") or {}
     cur = prog.get("current") or 0
     # 未 accept 的 mp 任务 progress 为 null（实测 Sequential_Tasks_3 未激活时全空），
@@ -1589,15 +1553,7 @@ def process_minichat_task(auth, code, opts, stats, uid8):
         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
         stats["already"] += 1
         return
-    # 未到上线时间（服务端 locked + unlock_at，如 Sequential_Tasks_5 的 2026-09-25）：
-    # accept 实测被拒（"task locked until 2026-09-25"），此时上报/claim 均无意义。
-    # 按日期自终止——解锁后同一命令无需改参数即自然开始执行；解锁前记 pending
-    # （可做但条件未到），不记 fail（既非错误也非死任务）。
-    if t.get("locked"):
-        print(f"[task_runner] {uid8} {code}: query locked（解锁 {t.get('unlock_at') or '?'}）-> 未到上线时间，跳过")
-        stats["pending"] += 1
-        return
-    if ast == "completed" or cur >= target:
+    if ast == "completed":
         if not opts.yes:
             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
             stats["pending"] += 1
@@ -1607,6 +1563,10 @@ def process_minichat_task(auth, code, opts, stats, uid8):
 
     if not opts.yes:
         print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 可点亮({kind})，dry-run 跳过")
+        stats["pending"] += 1
+        return
+
+    if opts.only_claim or cur >= target or (ast != "not_accepted" and not prog):
         stats["pending"] += 1
         return
 
@@ -1630,11 +1590,8 @@ def process_minichat_task(auth, code, opts, stats, uid8):
     if ast == "not_accepted":
         st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_ACCEPT_TASKS,
                            {"task_codes": [code]}, headers=MP_PLATFORM_HEADER)
-        res = (((r.get("data") or {}).get("results") or [{}])[0].get("status")
-               if isinstance(r, dict) else r)
-        print(f"[task_runner] {uid8} {code}: accept {st} {res}")
-        time.sleep(opts.gap)
-        if st != 200 or res != "accepted":
+        if st != 200 or not tc.accepted(r, code):
+            print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
             stats["fail"] += 1
             return
 
@@ -1645,13 +1602,19 @@ def process_minichat_task(auth, code, opts, stats, uid8):
         ev = build_event(auth, kind, obj_id, meta, i)
         st, sc = report_mp_event(auth, ev)
         print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st} code={sc} (mini growth)")
+        if st != 200 or type(sc) is not int or sc != 0:
+            stats["fail"] += 1
+            return
         time.sleep(opts.gap)
 
     time.sleep(2.0)  # 服务端归账留时
 
     # 3) 回读 + claim（mp 头）
-    t2 = _mp_task_status(auth, code) or t
-    ast2 = t2.get("accept_status")
+    t2 = _mp_task_status(auth, code)
+    ast2 = task_state(t2)
+    if not ast2:
+        stats["skip"] += 1
+        return
     prog2 = t2.get("progress") or {}
     cur2 = prog2.get("current", 0)
     # 回读同样要防 progress: null（键存在但值为 None 时 dict.get 的默认值不生效，
@@ -1662,7 +1625,7 @@ def process_minichat_task(auth, code, opts, stats, uid8):
         print(f"[task_runner] {uid8} {code}: {ast} -> claimed（本轮已入账）")
         stats["already"] += 1
         return
-    if ast2 == "completed" or cur2 >= target2:
+    if ast2 == "completed":
         claim_one(auth, code, uid8, stats, opts.gap, mp=True)
         return
     print(f"[task_runner] {uid8} {code}: report 未达 target（{cur2}/{target2}），WARN 待下次")
@@ -1672,6 +1635,23 @@ def process_minichat_task(auth, code, opts, stats, uid8):
 # --------------------------------------------------------------------------
 # 单任务处理
 # --------------------------------------------------------------------------
+def task_state(task):
+    """锁定、停用或状态不明时，不根据猜测的进度触发写操作。"""
+    if (not isinstance(task, dict) or task.get("locked", False) is not False
+            or task.get("enabled", True) is not True or task.get("in_period", True) is not True):
+        return None
+    state = task.get("accept_status")
+    if state not in ("not_accepted", "accepted", "in_progress", "completed", "claimed"):
+        return None
+    progress = task.get("progress")
+    if progress is not None:
+        if (not isinstance(progress, dict) or type(progress.get("current")) is not int
+                or type(progress.get("target")) is not int or progress["current"] < 0
+                or progress["target"] <= 0):
+            return None
+    return state
+
+
 def process_task(auth, code, t, opts, stats):
     uid8 = auth["uid"][:8]
     spec = resolve_task_spec(code, t)
@@ -1681,7 +1661,12 @@ def process_task(auth, code, t, opts, stats):
         stats["total"] += 1
         stats["skip"] += 1
         return
-    ast = t.get("accept_status")
+    ast = task_state(t)
+    if not ast:
+        print(f"[task_runner] {uid8} {code}: query 任务未开放或状态未知，skip")
+        stats["total"] += 1
+        stats["skip"] += 1
+        return
     prog = t.get("progress") or {}
     cur = prog.get("current") or 0
     target = prog.get("target") or spec.get("target") or 1
@@ -1694,35 +1679,20 @@ def process_task(auth, code, t, opts, stats):
         stats["skip"] += 1
         return
 
-    # 只领奖 模式：对已满足/已领任务执行 claim（已领->already_claimed 幂等），
-    # 未满足任务跳过（服务端对未完成任务返回 task not completed，不强行）。
-    if opts.only_claim:
-        if ast != "claimed" and (cur < target and ast != "completed"):
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未 completed，only_claim 跳过")
-            stats["pending"] += 1
-            return
-        if not opts.yes:
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> only_claim dry-run 跳过")
-            stats["pending"] += 1
-            return
-        claim_one(auth, code, uid8, stats, opts.gap)
-        return
-
-    # 已领：跳过（除 only_claim 外不重复领）
     if ast == "claimed":
         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
         stats["already"] += 1
         return
-
-    claimed_or_done = (cur >= target or ast == "completed")
-
-    # 已满足：走 claim
-    if claimed_or_done:
+    if ast == "completed":
         if not opts.yes:
             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
             stats["pending"] += 1
             return
         claim_one(auth, code, uid8, stats, opts.gap)
+        return
+    if opts.only_claim or cur >= target:
+        print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未确认完成，跳过")
+        stats["pending"] += 1
         return
 
     # black_cat 特殊：时段敏感
@@ -1741,14 +1711,6 @@ def process_task(auth, code, t, opts, stats):
 
     # 可点亮：计算需要上报次数（按 target 补齐）
     need = max(0, target - cur)
-    if need <= 0:
-        if not opts.yes:
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 可领(claim)，dry-run 跳过")
-            stats["already"] += 1
-            return
-        claim_one(auth, code, uid8, stats, opts.gap)
-        return
-
     if not opts.yes:
         ids = ids_for(spec, auth, need, offset=cur)
         shown = [i for i, _ in ids][:6]
@@ -1760,75 +1722,43 @@ def process_task(auth, code, t, opts, stats):
     light_up(auth, code, spec, cur, target, uid8, opts, stats)
 
 
-def _accept_with_verify(auth, code, uid8, gap) -> bool:
-    """accept 并验证登记生效：读 results[].status（而非只看 HTTP 200/msg——
-    实测上游存在 200 + msg=OK 但 status 非 accepted、accept 未真正登记的形态，
-    此时上报事件全部不归账，任务永远点不亮）。
-
-    返回 True=accept 已生效（本轮或此前）；False=重试后仍未生效。
-    判定以回读 accept_status 为准（响应 status 只是初筛）。
-    """
-    for attempt in (1, 2):
-        st, r = tc.accept_tasks(auth, [code])
-        status = ""
-        if isinstance(r, dict):
-            results = ((r.get("data") or {}).get("results") or [])
-            status = (results[0].get("status") or "") if results else (r.get("msg") or "")
-        else:
-            status = str(r)
-        # 回读确认登记生效（响应可能说 accepted 但服务端未落账）
-        t = tc.task_status(auth, code) or {}
-        ast = t.get("accept_status") or "not_accepted"
-        ok = (st == 200 and status == "accepted" and ast != "not_accepted")
-        print(f"[task_runner] {uid8} {code}: accept 尝试{attempt} {st} status={status} "
-              f"回读={ast}{' -> 生效' if ok else ''}")
-        if ok:
-            return True
-        time.sleep(gap)
-    return False
+def _accept_with_verify(auth, code, uid8) -> bool:
+    """服务端明确接受后只读确认一次，不重试写入。"""
+    st, r = tc.accept_tasks(auth, [code])
+    if st != 200 or not tc.accepted(r, code):
+        print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
+        return False
+    return task_state(tc.task_status(auth, code)) in ("accepted", "in_progress")
 
 
 def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
-    """accept(若未接，带登记验证与重试) → 按 target 补齐上报 → 回读 → 已满则 claim。"""
-    ast = tc.task_status(auth, code)
-    ast = ast.get("accept_status") if ast else "not_accepted"
+    """只有当前任务明确开放，且仍处于已接取状态时才执行原计划。"""
+    if code == "first_buddy" or spec.get("unsupported"):
+        print(f"[task_runner] {uid8} {code}: 需人工完成，请在官方服务中自行确认")
+        stats["skip"] += 1
+        return
+    ast = task_state(tc.task_status(auth, code))
+    if ast not in ("not_accepted", "accepted", "in_progress"):
+        stats["skip"] += 1
+        return
     if ast == "not_accepted":
-        if not _accept_with_verify(auth, code, uid8, opts.gap):
+        if not _accept_with_verify(auth, code, uid8):
             print(f"[task_runner] {uid8} {code}: accept 未登记生效，本轮跳过待下次")
             stats["fail"] += 1
             return
 
-    t_now = tc.task_status(auth, code) or {}
-    prog = t_now.get("progress") or {}
-    cur = prog.get("current") or cur
-    tgt = prog.get("target") or target
+    t_now = tc.task_status(auth, code)
+    if task_state(t_now) not in ("accepted", "in_progress") or not t_now.get("progress"):
+        print(f"[task_runner] {uid8} {code}: 任务状态或进度无法确认，跳过")
+        stats["skip"] += 1
+        return
+    prog = t_now["progress"]
+    cur, tgt = prog["current"], prog["target"]
     need = max(0, tgt - cur)
     if cap > 0:
         need = min(need, cap)
     if need <= 0:
         print(f"[task_runner] {uid8} {code}: report 无需上报（{cur}/{tgt}）")
-    elif spec["kind"] == "buddyfirst":
-        # 领养第一只 Buddy：report（前置解锁）→ agreement → buddy/first
-        # （fork adoptBuddy。buddy/first 直接发积分 +300c+8e，任务状态随之 completed；
-        #   门槛未达时服务端返回 HTTP 400 "first_buddy task not completed yet"，如实标注）。
-        st_r, sc = tc.report_activity(auth, count=1, gap=opts.gap)[0]
-        print(f"[task_runner] {uid8} {code}: report {st_r} code={sc} 前置解锁")
-        time.sleep(2.0)  # 服务端事件归账留时
-        st_a, ag = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_AGREEMENT, {"agree": True})
-        print(f"[task_runner] {uid8} {code}: buddy/agreement -> {st_a} code={(ag.get('code') if isinstance(ag, dict) else ag)}")
-        time.sleep(opts.gap)
-        st_b, bf = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_FIRST, {})
-        msg = bf.get("msg") if isinstance(bf, dict) else bf
-        data = bf.get("data") or {} if isinstance(bf, dict) else {}
-        cred = data.get("credit") or 0 if isinstance(data, dict) else 0
-        energy = data.get("energy") or 0
-        print(f"[task_runner] {uid8} {code}: buddy/first -> {st_b} {msg} credit=+{cred} energy=+{energy}")
-        # 领养直给积分即任务完成：直接计入入账汇总（后续 claim 为 already_claimed）
-        if st_b == 200 and (isinstance(bf, dict) and bf.get("code") in (0, None)):
-            stats["ok"] += 1
-            stats["credit"] += cred
-            stats["energy"] += energy
-        time.sleep(2.0)
     elif spec["kind"] == "richmeow":
         # 桌面指纹 6 连对话事件链（fork DesktopChatSequence），单组即一次完整对话
         for i in range(need):
@@ -1838,8 +1768,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
             msg = f"req-{ms}-{i}-user"
             events = desktop_chat_sequence(auth, conv, req, msg, "fast-model", "fast-model")
             st_r, sc = report_desktop_events(auth, events)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                  f"deskchain conv={conv}")
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
@@ -1863,7 +1792,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
             if err:
                 print(f"[task_runner] {uid8} {code}: 真实对话失败({err})，本轮跳过")
                 stats["fail"] += 1
-                continue
+                return
             events = desktop_chat_sequence(auth, conv, req_id,
                                            "msg-" + req_id[-8:], "fast-model", "fast-model")
             for ev in events:
@@ -1874,8 +1803,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
                     ev["expert_industry_id"] = ""
             events.append(desktop_expert_actual_use_local(expert, conv, req_id))
             st_r, sc = report_desktop_events(auth, events)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} "
-                  f"code={sc} {spec['kind']} req={req_id}")
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < len(ids) - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
@@ -1897,30 +1825,18 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
                 return
             ev = build_skill_share_event(skill, channel["channel_id"])
             st_r, sc = report_desktop_events(auth, [ev])
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                  f"skill_share channel={channel['channel_id']}")
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
     elif spec["kind"] == "buddy5":
-        # 五连「进入 Buddy 应用」事件（fork DesktopBuddyAppSequence，两账号实测点亮）；
-        # 上报失败（非 200 / code!=0）降级为单发 buddyapp_enter_click（旧形状兜底）。
+        # 报告未获确认时停止，不能改成另一种事件重发。
         buddy_id, buddy_name = BUDDY_APPS.get(code, ("", "Buddy"))
         for i in range(need):
             events = desktop_buddy5_sequence(auth, buddy_id, buddy_name)
             st_r, sc = report_desktop_events(auth, events)
-            if st_r != 200 or sc != 0:
-                now = int(time.time() * 1000)
-                single = {"eventCode": "buddyapp_enter_click", "timestamp": now,
-                          "reportDelay": 0, "elementId": buddy_id,
-                          "elementName": buddy_name, "position": 1,
-                          "isFirstPage": "0", "userId": auth["uid"]}
-                st2, sc2 = report_desktop_events(auth, [single])
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"buddy5 失败 -> 降级单发 {st2} code={sc2}")
-            else:
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"buddy5 id={buddy_id}")
+            tc.report_ok(st_r, sc)
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
@@ -1951,11 +1867,14 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
 
     # 回读确认
     t2 = tc.task_status(auth, code)
-    prog2 = (t2.get("progress") or {}) if t2 else {}
+    ast2 = task_state(t2)
+    if not ast2:
+        stats["skip"] += 1
+        return
+    prog2 = t2.get("progress") or {}
     cur2 = prog2.get("current", 0)
-    ast2 = t2.get("accept_status") if t2 else "?"
     print(f"[task_runner] {uid8} {code}: query re-read {cur2}/{prog2.get('target', tgt)} accept_status={ast2}")
-    if ast2 != "claimed" and cur2 >= prog2.get("target", tgt):
+    if ast2 == "completed":
         claim_one(auth, code, uid8, stats, opts.gap)
     elif ast2 != "claimed":
         # 未点亮：如实标注，不强行刷
@@ -1967,13 +1886,22 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
 # --------------------------------------------------------------------------
 def process_account(auth, opts, stats):
     uid8 = auth["uid"][:8]
+    tc.check_account(auth)
+    if opts.only_codes and set(opts.only_codes) == {"first_buddy"}:
+        print(f"[task_runner] {uid8} first_buddy: {UNSUPPORTED_TASKS['first_buddy']['reason']}，skip")
+        stats["total"] += 1
+        stats["skip"] += 1
+        return
     print(f"== {uid8} ({auth['nick']}) ==")
     # 只读 oracle：能量余额（上下文参考，dry-run/REAL 都显示）
     try:
         st_e, r_e = tc.do_get(auth, tc.chat_base(auth), PATH_ENERGY)
-        if st_e == 200 and isinstance(r_e, dict) and r_e.get("code") == 0:
-            bal = (r_e.get("data") or {}).get("balance", "?")
-            print(f"[task_runner] {uid8} query energy balance={bal}")
+        if st_e == 200 and tc.success(r_e) and isinstance(r_e.get("data"), dict):
+            bal = r_e["data"].get("balance")
+            if type(bal) is int and bal >= 0:
+                print(f"[task_runner] {uid8} query energy balance={bal}")
+    except tc.TaskStopped:
+        raise
     except Exception:
         pass
     try:
@@ -2087,7 +2015,7 @@ def main():
     ap.add_argument("--only", action="append", default=None, dest="only_codes",
                     help="只处理指定 task_code（可多次）")
     ap.add_argument("--only-claim", action="store_true",
-                    help="只领奖不点亮（已完成任务直接 claim，已领幂等）")
+                    help="只对服务端确认已完成且未领取的任务发起一次领取")
     ap.add_argument("--gap", type=float, default=1.0, help="动作间隔秒数（默认 1.0）")
     tc.add_account_spacing_arguments(ap)
     a = ap.parse_args()
@@ -2102,7 +2030,7 @@ def main():
     prefixes = []
     for acc in a.accounts:
         if acc.upper() == "ALL":
-            prefixes += [os.path.basename(p)[10:18]
+            prefixes += [os.path.basename(p)
                          for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
         else:
             prefixes.append(acc)
@@ -2114,16 +2042,15 @@ def main():
             prefixes2.append(p)
 
     mode = "REAL" if a.yes else "DRY-RUN"
-    print(f"mode={mode} accounts={prefixes2} only={a.only_codes or 'all'} "
+    print(f"mode={mode} accounts={len(prefixes2)} only={a.only_codes or 'all'} "
           f"only_claim={a.only_claim} gap={a.gap}")
-    if a.yes and len(prefixes2) > 2 and not a.only_codes and not a.only_claim:
-        print("WARN: 全量批量 + --yes 未限定 --only，注意 54 号批量——请确认 Hermes 决策后再跑")
 
     for p in prefixes2:
         try:
             c = tc.load_auth(p)
         except SystemExit as e:
-            print(f"ERR: {e}")
+            print(f"[skip] {e}")
+            stats["skip"] += 1
             continue
         stats["accounts"] += 1
         # global realm 不适用 CN 任务中心：明确跳过、不发起任何请求（P2 门控结论）。
@@ -2133,7 +2060,12 @@ def main():
             stats["skip"] += 1
             continue
         account_spacing.wait()
-        process_account(c, a, stats)
+        try:
+            with tc.task_scope(c):
+                process_account(c, a, stats)
+        except RuntimeError as e:
+            print(f"[task_runner] 本账号已停止: {e}")
+            stats["fail"] += 1
 
     print_summary(stats)
 
