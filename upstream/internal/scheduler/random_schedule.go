@@ -14,11 +14,14 @@ type scheduledAccountKey struct{}
 // accountGap adds jitter to the original minimum pacing, only on scheduled
 // traversals. Manual calls and a zero range keep their existing behavior.
 func (s *Scheduler) accountGap(ctx context.Context, base time.Duration) time.Duration {
-	if ctx.Value(scheduledAccountKey{}) != true || s.cfg.AccountDelayMaxSeconds <= 0 {
+	if ctx.Value(scheduledAccountKey{}) != true {
 		return base
 	}
 	lo, hi := s.cfg.AccountDelayMinSeconds, s.cfg.AccountDelayMaxSeconds
-	if lo < 0 || hi < lo || hi > 600 {
+	if b := activeBatch(ctx); b != nil {
+		lo, hi = b.task.MinDelay, b.task.MaxDelay
+	}
+	if lo < 0 || hi <= 0 || hi < lo || hi > 600 {
 		return base
 	}
 	seconds := lo + rand.Intn(hi-lo+1)
