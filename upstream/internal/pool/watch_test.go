@@ -1,9 +1,13 @@
 package pool
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,8 +53,7 @@ func TestDirFingerprintDetectsChange(t *testing.T) {
 		t.Error("新增文件后指纹应变化")
 	}
 
-	// 内容修改（同名覆盖，模拟凭证刷新）：文件名不变，仅 mtime/size 变
-	time.Sleep(10 * time.Millisecond)
+	// 内容修改（同名覆盖，模拟凭证刷新）
 	writeAuthFile(t, dir, "u1", "一号改")
 	afterMod, _ := dirFingerprint(dir)
 	if afterMod == afterAdd {
@@ -73,8 +76,8 @@ func TestDirFingerprintUnreadable(t *testing.T) {
 	}
 }
 
-// TestStartAuthDirWatchNoopOnBadDir 目录不可读时返回可用的 no-op 停止函数，不 panic。
-func TestStartAuthDirWatchNoopOnBadDir(t *testing.T) {
+// TestStartAuthDirWatchStopOnBadDir 目录暂不可读也能安全停止监听。
+func TestStartAuthDirWatchStopOnBadDir(t *testing.T) {
 	p := New(filepath.Join(t.TempDir(), "state.json"))
 	defer p.Close()
 
@@ -193,4 +196,213 @@ func statusByUID(t *testing.T, p *Pool, uid string) Status {
 	}
 	t.Fatalf("账号 %s 不在池中", uid)
 	return Status{}
+}
+
+func rewriteWatchWeight(t *testing.T, path string, weight int) {
+	t.Helper()
+	stamp := time.Unix(1700000000, 0)
+	raw := []byte(fmt.Sprintf(`{"uid":"u1","accessToken":"private-fixture-token","realm":"cn","weight":%d}`, weight))
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWatchContentFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	first, ok := dirFingerprint(dir)
+	if !ok || first == "" || strings.Contains(first, "private-fixture-token") || strings.Contains(first, "workbuddy-u1") {
+		t.Fatal("missing or sensitive fingerprint")
+	}
+	rewriteWatchWeight(t, path, 2)
+	second, ok := dirFingerprint(dir)
+	if !ok || first == second {
+		t.Fatal("same length and timestamp hid a changed weight")
+	}
+	if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ignored.json"), []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := dirFingerprint(dir); !ok || fp != second {
+		t.Fatal("metadata-only change or unrelated JSON caused reload")
+	}
+}
+
+func TestWatchClosesStartupGap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	p := New("")
+	defer p.Close()
+	p.reloadAuthDir(dir)
+	p.Cooldown("u1", CoolSoft, time.Hour, "fixture")
+	rewriteWatchWeight(t, path, 2)
+	stop := p.StartAuthDirWatch(dir)
+	defer stop()
+	if a := p.AuthByUID("u1"); a == nil || a.Weight != 2 {
+		t.Fatal("credential changed before watcher startup was lost")
+	}
+	if !statusByUID(t, p, "u1").Cooling {
+		t.Fatal("watch disrupted cooldown")
+	}
+}
+
+func TestWatchRetriesUntilDirectoryRecovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "late-mount")
+	p := New("")
+	defer p.Close()
+	stop := p.startAuthDirWatch(dir, 10*time.Millisecond)
+	defer stop()
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path+".tmp", 3)
+	if err := os.Rename(path+".tmp", path); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if a := p.AuthByUID("u1"); a != nil && a.Weight == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("watch did not resume after startup I/O failure")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); stop() }()
+	}
+	wg.Wait()
+}
+
+func TestWatchDoesNotFollowAccountSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := writeAuthFile(t, t.TempDir(), "outside", "outside")
+	if err := os.Symlink(outside, filepath.Join(dir, "workbuddy-link.json")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	p := New("")
+	defer p.Close()
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("outside") != nil {
+		t.Fatal("watch loaded credentials through a symlink")
+	}
+}
+
+func TestWatchTransientReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "u1", "one")
+	p := New("")
+	defer p.Close()
+	auths, err := auth.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SyncToDir(auths)
+	p.reloadAuthDir(filepath.Join(dir, "unmounted"))
+	if p.AuthByUID("u1") == nil {
+		t.Fatal("I/O failure treated as an empty directory")
+	}
+}
+
+func TestWatchAppliesOncePerContentChange(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "[group] 账号")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	first := p.AuthByUID("u1")
+	if first == nil || first.Weight != 1 {
+		t.Fatal("initial account not loaded")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != first {
+		t.Fatal("unchanged credentials were replaced")
+	}
+	rewriteWatchWeight(t, path, 2)
+	state.poll(p, dir)
+	second := p.AuthByUID("u1")
+	if second == nil || second.Weight != 2 {
+		t.Fatal("fixed timestamp update was not loaded")
+	}
+	state.poll(p, filepath.Join(dir, "missing"))
+	if p.AuthByUID("u1") != second {
+		t.Fatal("temporary I/O error replaced active credentials")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != second {
+		t.Fatal("unchanged credentials were replaced on recovery")
+	}
+	if err := os.Rename(path, path+".disabled"); err != nil {
+		t.Fatal(err)
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != nil {
+		t.Fatal("disabled account still loaded")
+	}
+}
+
+func TestWatchSkipsUnsafeFilesAndLoadsRepairs(t *testing.T) {
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "valid", "one")
+	if err := os.Mkdir(filepath.Join(dir, "workbuddy-folder.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	huge := append([]byte(`{"uid":"u1","accessToken":"fixture","realm":"cn"}`), bytes.Repeat([]byte{' '}, auth.MaxAuthFileBytes)...)
+	if err := os.WriteFile(path, huge, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	valid := p.AuthByUID("valid")
+	if valid == nil || p.AuthByUID("u1") != nil {
+		t.Fatal("invalid file loaded or valid account blocked")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("valid") != valid {
+		t.Fatal("unchanged invalid file caused repeated reload")
+	}
+	rewriteWatchWeight(t, path, 1)
+	state.poll(p, dir)
+	if p.AuthByUID("u1") == nil {
+		t.Fatal("repaired file was not detected")
+	}
+}
+
+func TestWatchCatchesRealmBackfill(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-legacy.json")
+	if err := os.WriteFile(path, []byte(`{"uid":"legacy","accessToken":"fixture"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	got := p.AuthByUID("legacy")
+	if got == nil || got.RealmStored() != "cn" {
+		t.Fatal("legacy realm not backfilled on first load")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("legacy") != got {
+		t.Fatal("stale fingerprint caused a redundant reload after realm backfill")
+	}
 }

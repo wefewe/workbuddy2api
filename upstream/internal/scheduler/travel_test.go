@@ -20,7 +20,8 @@ import (
 type travelStub struct {
 	buddy       string // /buddy/info 的 data.buddy 原文（"null" 或对象）
 	state       string // /travel/status 的 data 原文
-	firstStatus int    // /buddy/first 的 HTTP 状态码（非 0 时按业务错误返回）
+	config      string
+	configCalls atomic.Int32
 
 	infoCalls, statusCalls, departCalls atomic.Int32
 	claimCalls, firstCalls, agreeCalls  atomic.Int32
@@ -36,6 +37,13 @@ func (s *travelStub) handler() http.Handler {
 		case "/activity/growth/buddy/travel/status":
 			s.statusCalls.Add(1)
 			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":%s}`, s.state)
+		case "/activity/growth/buddy/travel/config":
+			s.configCalls.Add(1)
+			config := s.config
+			if config == "" {
+				config = `{"enabled":true,"locations":[{"id":4}]}`
+			}
+			fmt.Fprintf(w, `{"code":0,"data":%s}`, config)
 		case "/activity/growth/buddy/travel/depart":
 			s.departCalls.Add(1)
 			var body struct {
@@ -54,11 +62,6 @@ func (s *travelStub) handler() http.Handler {
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{"reward_credit":9}}`))
 		case "/activity/growth/buddy/first":
 			s.firstCalls.Add(1)
-			if s.firstStatus >= 400 {
-				w.WriteHeader(s.firstStatus)
-				w.Write([]byte(`{"code":400,"msg":"first_buddy task not completed yet"}`))
-				return
-			}
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{"buddy":{"id":1,"name":"档案喵"}}}`))
 		case "/activity/growth/buddy/agreement":
 			s.agreeCalls.Add(1)
@@ -79,9 +82,11 @@ func billingAndGrowthServer(stub *travelStub) *httptest.Server {
 	growth := stub.handler()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v2/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
-		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":100,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
 			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
@@ -127,8 +132,8 @@ func TestRunCheckinNowNoLongerTriggersTravel(t *testing.T) {
 	}
 }
 
-// TestRunTravelNowAdoptsOnNoBuddy 旅行独立排程：无猫 → 同意协议 + 领养。
-func TestRunTravelNowAdoptsOnNoBuddy(t *testing.T) {
+// 无猫账号的旅行任务绝不代签协议或自动领养。
+func TestRunTravelNowNeverAdopts(t *testing.T) {
 	fastTravel(t)
 	stub := &travelStub{buddy: "null"}
 	srv := stub.server()
@@ -140,11 +145,8 @@ func TestRunTravelNowAdoptsOnNoBuddy(t *testing.T) {
 	if n := stub.infoCalls.Load(); n != 1 {
 		t.Errorf("buddy/info calls=%d want 1", n)
 	}
-	if n := stub.firstCalls.Load(); n != 1 {
-		t.Errorf("buddy/first calls=%d want 1（无猫应尝试领养）", n)
-	}
-	if n := stub.agreeCalls.Load(); n != 1 {
-		t.Errorf("buddy/agreement calls=%d want 1", n)
+	if stub.firstCalls.Load() != 0 || stub.agreeCalls.Load() != 0 || stub.statusCalls.Load() != 0 || stub.configCalls.Load() != 0 {
+		t.Error("无猫时只能查询一次 buddy/info")
 	}
 }
 
@@ -192,24 +194,18 @@ func TestRunTravelStateMachine(t *testing.T) {
 		name         string
 		buddy        string
 		state        string
-		firstStatus  int
 		wantInfo     int32
 		wantStatus   int32
 		wantDepart   int32
 		wantClaim    int32
-		wantFirst    int32
-		wantAgree    int32
 		wantLocation int64
 		wantRecord   int64
 	}{
-		{
-			name: "无猫-领养成功", buddy: "null",
-			wantInfo: 1, wantFirst: 1, wantAgree: 1,
-		},
-		{
-			name: "无猫-门槛未达-静默跳过", buddy: "null", firstStatus: 400,
-			wantInfo: 1, wantFirst: 1, wantAgree: 1,
-		},
+		{name: "无猫", buddy: "null", wantInfo: 1},
+		{name: "空档案", buddy: "{}", wantInfo: 1},
+		{name: "缺少限额标记", buddy: buddyPresent, state: `{"state":"idle"}`, wantInfo: 1, wantStatus: 1},
+		{name: "不匹配的档案", buddy: buddyPresent, state: `{"state":"idle","daily_limit_reached":false,"buddy_id":9}`, wantInfo: 1, wantStatus: 1},
+		{name: "负记录编号", buddy: buddyPresent, state: `{"state":"arrived","record_id":-9}`, wantInfo: 1, wantStatus: 1},
 		{
 			name: "有猫-idle-未达上限-派出", buddy: buddyPresent,
 			state:    `{"state":"idle","daily_limit_reached":false}`,
@@ -245,7 +241,7 @@ func TestRunTravelStateMachine(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fastTravel(t)
-			stub := &travelStub{buddy: tc.buddy, state: tc.state, firstStatus: tc.firstStatus}
+			stub := &travelStub{buddy: tc.buddy, state: tc.state}
 			srv := stub.server()
 			defer srv.Close()
 
@@ -260,8 +256,9 @@ func TestRunTravelStateMachine(t *testing.T) {
 			want := map[string]int32{
 				"info": tc.wantInfo, "status": tc.wantStatus,
 				"depart": tc.wantDepart, "claim": tc.wantClaim,
-				"first": tc.wantFirst, "agreement": tc.wantAgree,
+				"first": 0, "agreement": 0, "config": tc.wantDepart + tc.wantClaim,
 			}
+			got["config"] = stub.configCalls.Load()
 			for k, w := range want {
 				if got[k] != w {
 					t.Errorf("%s calls=%d want %d", k, got[k], w)
@@ -277,47 +274,129 @@ func TestRunTravelStateMachine(t *testing.T) {
 	}
 }
 
-// TestRunTravelAdoptThresholdTriedOncePerDay 门槛未达（400）当日只试一次，后续巡检静默跳过。
-func TestRunTravelAdoptThresholdTriedOncePerDay(t *testing.T) {
-	fastTravel(t)
-	stub := &travelStub{buddy: "null", firstStatus: 400}
+func TestTravelRequiresOpenConfigForEveryAction(t *testing.T) {
+	for _, cfg := range []string{
+		`{"enabled":false,"locations":[{"id":4}]}`, `{"enabled":null,"locations":[{"id":4}]}`,
+		`{"enabled":true,"locations":[]}`, `{"enabled":true,"locations":null}`,
+		`{"enabled":true,"active":false,"locations":[{"id":4}]}`, `{"enabled":true,"locations":[{"id":-1}]}`,
+		`{"enabled":true,"locations":[{"id":2}]}`, `{"enabled":true,"locations":[{"id":4,"enabled":false}]}`,
+		`{"enabled":true,"locations":[{"id":4},{"id":4,"enabled":false}]}`,
+		`{"enabled":false,"enabled":true,"locations":[{"id":4}]}`,
+	} {
+		stub := &travelStub{buddy: `{"id":7}`, state: `{"state":"idle","daily_limit_reached":false}`, config: cfg}
+		srv := stub.server()
+		s, _ := newTravelScheduler(t, srv, "u")
+		s.RunTravelNow()
+		srv.Close()
+		if stub.configCalls.Load() != 1 || stub.departCalls.Load() != 0 || stub.claimCalls.Load() != 0 {
+			t.Errorf("unauthorized config %s", cfg)
+		}
+	}
+	stub := &travelStub{buddy: `{"id":7}`, state: `{"state":"arrived","record_id":1}`, config: `{"enabled":false}`}
 	srv := stub.server()
 	defer srv.Close()
-
-	s, _ := newTravelScheduler(t, srv, "u1")
+	s, _ := newTravelScheduler(t, srv, "u")
 	s.RunTravelNow()
-	s.RunTravelNow()
-	s.RunTravelNow()
-
-	if n := stub.firstCalls.Load(); n != 1 {
-		t.Errorf("first calls=%d want 1（当日只试一次）", n)
-	}
-	if n := stub.agreeCalls.Load(); n != 1 {
-		t.Errorf("agreement calls=%d want 1", n)
-	}
-	if n := stub.infoCalls.Load(); n != 3 {
-		t.Errorf("info calls=%d want 3（仍每趟查有无猫）", n)
+	if stub.configCalls.Load() != 1 || stub.claimCalls.Load() != 0 {
+		t.Error("closed activity must not claim")
 	}
 }
 
-// TestRunTravelAdoptTriedExpiresNextDay 跨自然日后允许重新尝试领养。
-func TestRunTravelAdoptTriedExpiresNextDay(t *testing.T) {
+func TestTravelRechecksBeforeWrite(t *testing.T) {
+	for _, step := range []string{"disable", "cancel", "replace"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stub := &travelStub{buddy: `{"id":7}`, state: `{"state":"idle","daily_limit_reached":false}`}
+			var p *pool.Pool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/travel/config") {
+					switch step {
+					case "disable":
+						p.Disable("u", "paused")
+					case "cancel":
+						cancel()
+					case "replace":
+						p.Add(&auth.Auth{UID: "u", AccessToken: "new", RefreshToken: "new-rt", ExpiresAt: 9999999999})
+					}
+				}
+				stub.handler().ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			s, accounts := newTravelScheduler(t, srv, "u")
+			p = accounts
+			s.runTravel(ctx)
+			if stub.configCalls.Load() != 1 || stub.departCalls.Load() != 0 {
+				t.Errorf("config=%d depart=%d", stub.configCalls.Load(), stub.departCalls.Load())
+			}
+		})
+	}
+}
+
+func TestConcurrentTravelDispatchDoesNotDuplicate(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	stub := &travelStub{buddy: `{"id":7}`, state: `{"state":"idle","daily_limit_reached":false}`}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/buddy/info") && calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		stub.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	s, _ := newTravelScheduler(t, srv, "u")
+	done := make(chan struct{})
+	go func() { s.RunTravelNow(); close(done) }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("travel check did not start")
+	}
+	s.RunTravelNow()
+	close(release)
+	<-done
+	if calls.Load() != 1 || stub.departCalls.Load() != 1 {
+		t.Fatal("concurrent schedule duplicated travel")
+	}
+}
+
+func TestTravelWaitIsScopedAndRespectsRetryAfter(t *testing.T) {
 	fastTravel(t)
-	stub := &travelStub{buddy: "null", firstStatus: 400}
+	var calls atomic.Int32
+	stub := &travelStub{buddy: "null"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-User-Id") == "waiting" {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "3600")
+			http.Error(w, "private-fixture", 429)
+			return
+		}
+		stub.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	s, _ := newTravelScheduler(t, srv, "waiting", "normal")
+	s.RunTravelNow()
+	s.RunTravelNow()
+	if calls.Load() != 1 || stub.infoCalls.Load() != 2 || time.Until(s.travelWait["waiting"]) < 59*time.Minute {
+		t.Errorf("waiting=%d normal=%d wait=%v", calls.Load(), stub.infoCalls.Load(), s.travelWait)
+	}
+}
+
+func TestTravelNoGlobalDowngradeOrExpiredToken(t *testing.T) {
+	auth.SetGlobalEnabled(false)
+	defer auth.SetGlobalEnabled(true)
+	stub := &travelStub{buddy: "null"}
 	srv := stub.server()
 	defer srv.Close()
-
-	s, _ := newTravelScheduler(t, srv, "u1")
-	s.markAdoptTried("u1") // 当日已试过
+	s, p := newTravelScheduler(t, srv)
+	p.Add(&auth.Auth{UID: "int", AccessToken: "at", RefreshToken: "rt", Domain: "www.workbuddy.ai"})
+	p.Add(&auth.Auth{UID: "org", AccessToken: "at", RefreshToken: "rt", EnterpriseID: "org"})
+	p.Add(&auth.Auth{UID: "expired", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Unix() - 1})
 	s.RunTravelNow()
-	if n := stub.firstCalls.Load(); n != 0 {
-		t.Fatalf("first calls=%d want 0（当日已试过）", n)
-	}
-
-	s.adoptTried["u1"] = "2000-01-01" // 模拟昨日记录
-	s.RunTravelNow()
-	if n := stub.firstCalls.Load(); n != 1 {
-		t.Errorf("first calls=%d want 1（跨日应重试）", n)
+	if stub.infoCalls.Load() != 0 {
+		t.Fatal("unexpected CN travel request")
 	}
 }
 
@@ -339,6 +418,8 @@ func TestRunTravelSkipsDisabledAndFailedAccounts(t *testing.T) {
 			w.Write([]byte(`{"code":0,"data":{"buddy":{"id":1}}}`))
 		case r.URL.Path == "/activity/growth/buddy/travel/status":
 			w.Write([]byte(`{"code":0,"data":{"state":"idle","daily_limit_reached":false}}`))
+		case r.URL.Path == "/activity/growth/buddy/travel/config":
+			w.Write([]byte(`{"code":0,"data":{"enabled":true,"locations":[{"id":4}]}}`))
 		case r.URL.Path == "/activity/growth/buddy/travel/depart":
 			okDepart.Add(1)
 			w.Write([]byte(`{"code":0,"data":{}}`))
@@ -406,10 +487,6 @@ func TestRunTravelActionErrorsDoNotAbort(t *testing.T) {
 			fail()
 		case uid == "claim" && r.URL.Path == "/activity/growth/buddy/travel/claim": // 领奖失败
 			fail()
-		case uid == "agree" && r.URL.Path == "/activity/growth/buddy/agreement": // 同意协议失败
-			fail()
-		case uid == "first" && r.URL.Path == "/activity/growth/buddy/first": // 领养非门槛类失败
-			fail()
 		case r.URL.Path == "/activity/growth/buddy/info":
 			if uid == "claim" {
 				w.Write([]byte(`{"code":0,"data":{"buddy":{"id":1}}}`))
@@ -426,18 +503,18 @@ func TestRunTravelActionErrorsDoNotAbort(t *testing.T) {
 				return
 			}
 			w.Write([]byte(`{"code":0,"data":{"state":"idle","daily_limit_reached":false}}`))
+		case r.URL.Path == "/activity/growth/buddy/travel/config":
+			w.Write([]byte(`{"code":0,"data":{"enabled":true,"locations":[{"id":4}]}}`))
 		case r.URL.Path == "/activity/growth/buddy/travel/depart":
 			okDepart.Add(1)
 			w.Write([]byte(`{"code":0,"data":{}}`))
-		case r.URL.Path == "/activity/growth/buddy/agreement":
-			w.Write([]byte(`{"code":0,"data":{"agreed":true}}`))
 		default:
 			http.Error(w, "not found", 404)
 		}
 	}))
 	defer srv.Close()
 
-	s, _ := newTravelScheduler(t, srv, "agree", "bdinfo", "claim", "depart", "first", "ok", "status")
+	s, _ := newTravelScheduler(t, srv, "bdinfo", "claim", "depart", "ok", "status")
 	s.RunTravelNow() // 不应 panic
 
 	// 末位账号（uid 排序后 ok 排在 status 前，但都在失败账号之后）照常完成派出。
@@ -448,7 +525,7 @@ func TestRunTravelActionErrorsDoNotAbort(t *testing.T) {
 
 // TestRunTravelLoopCancelsWhenDisabled 无任何整点任务时 Run 不空转，ctx 取消即返回。
 func TestRunTravelLoopCancelsWhenDisabled(t *testing.T) {
-	s := &Scheduler{cfg: Config{}, adoptTried: map[string]string{}}
+	s := &Scheduler{cfg: Config{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { s.Run(ctx); close(done) }()

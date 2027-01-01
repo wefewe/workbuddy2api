@@ -1,19 +1,23 @@
 // travel.go 猫猫旅行巡检状态机：随旅行时点（travel_hours，默认 09 点）对池内每个可用账号单趟推进一次。
-// 无猫 → 同意协议 + 领养；有猫 → 按 travel/status 分派 派出 / 领奖 / 跳过。
+// 仅服务已在官方服务完成领养的账号。
 package scheduler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"regexp"
 	"time"
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
 
 const (
-	// travelLocationID 派出地点固定 4（古镇客栈）：4 个地点收益/时长区间完全相同，无最优解。
+	// 保留原计划的地点。若官方不再开放该地点，不尝试其他地点。
 	travelLocationID = 4
 
 	// travelStateIdle 空闲可派出；travelStateTraveling 在途；travelStateArrived 到站可领奖。
@@ -66,147 +70,165 @@ func (s *Scheduler) RunTravelNow() {
 	s.runTravel(context.Background())
 }
 
-// runTravel 旅行巡检遍历，随 ctx 取消立即退出。
-// 禁用账号跳过；401/查询失败只跳过该账号本轮（不强刷 token，交 22:00 keepalive）；
-// 账号间限速 travelAccountDelay（sleepCtx：取消时立即放弃后续账号）。
+// runTravel 旅行任务每批只执行一次，按账号遵守服务端等待时间。
 func (s *Scheduler) runTravel(ctx context.Context) {
+	if !s.travelMu.TryLock() {
+		return
+	}
+	defer s.travelMu.Unlock()
+	for uid, until := range s.travelWait {
+		if !time.Now().Before(until) {
+			delete(s.travelWait, uid)
+		}
+	}
 	first := true
-	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+	for _, st := range s.batchAccounts(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) || time.Now().Before(s.travelWait[st.UID]) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.RefreshTokenValue() == "" {
+		if a == nil || a.SkipTasks || a.RefreshTokenValue() == "" || a.NativeRealm() != "cn" || a.EnterpriseID != "" {
 			continue
 		}
-		if a.SkipTasks {
-			continue // 账号级「只转发、不跑任务」（issue #437）
+		if !s.waitAccount(ctx, &first, travelAccountDelay) {
+			return
 		}
-		if a.IsGlobal() {
-			continue // D4 门控：global 无猫猫旅行体系，不发起任何上游调用
+		if !s.taskAccessReady(a) || !s.startAccount(ctx, a) {
+			continue
 		}
-		if !first {
-			if !sleepCtx(ctx, s.accountGap(ctx, travelAccountDelay)) {
-				return // 优雅停机：不等限速睡满，剩余账号下轮再巡
-			}
-		}
-		first = false
-		s.travelOne(a)
+		s.travelOne(ctx, a)
 	}
 }
 
-// travelOne 单账号单趟状态机：查有无猫 + 查状态 + 最多一个动作，不轮询不等待。
-func (s *Scheduler) travelOne(a *auth.Auth) {
-	buddy, err := s.cfg.Upstream.BuddyInfo(a)
+// 只把固定诊断、HTTP 状态和有效业务码写入任务日志，不记录原始响应或账号凭据。
+var travelCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
+
+func travelFailure(err error) (reason string, wait time.Duration, detail string) {
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		if ue.Status >= 100 && ue.Status <= 599 {
+			detail = fmt.Sprintf(" http=%d", ue.Status)
+		}
+		if travelCode.MatchString(ue.Code) {
+			detail += " code=" + ue.Code
+		}
+		if ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0 {
+			wait = max(5*time.Minute, ue.RetryAfter)
+		}
+		switch {
+		case ue.Status == 401 || ue.Status == 403 || upstream.IsAuthFailure(ue.Kind):
+			reason = "denied"
+		case wait > 0:
+			reason = "paused"
+		default:
+			reason = "upstream"
+		}
+		return
+	}
+	switch {
+	case errors.Is(err, upstream.ErrBuddySetup):
+		reason = "setup"
+	case errors.Is(err, upstream.ErrTravelUnavailable):
+		reason = "unavailable"
+	case errors.Is(err, upstream.ErrTravelNetwork):
+		reason = "network"
+	case errors.Is(err, upstream.ErrTravelSession):
+		reason = "session_changed"
+	case errors.Is(err, upstream.ErrTravelStale):
+		reason = "stale"
+	default:
+		reason = "invalid_reply"
+	}
+	return
+}
+
+// 不从时间戳推断已到站。每次计划只信本轮状态和配置，最多执行一次原有操作。
+func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	unchanged, scope, day := a.AccessUnchanged(), pool.ScopeOf(a), travelDay(time.Now())
+	current := func() bool {
+		return ctx.Err() == nil && unchanged() && scope.Matches(a) && s.taskAccessReady(a) &&
+			day == travelDay(time.Now())
+	}
+	if !current() {
+		return
+	}
+	// 昵称可以包含冒号或换行。面板按 UID 前缀解析任务归属，再从本地目录补昵称。
+	label := logfmt.UID8(a.UID)
+	fail := func(stage string, err error) {
+		reason, wait, detail := travelFailure(err)
+		if wait > 0 {
+			s.travelWait[a.UID] = time.Now().Add(wait)
+			var ue *upstream.Error
+			if errors.As(err, &ue) {
+				switch {
+				case ue.AccessExpired():
+					s.cfg.Pool.NoteAccessExpiry(a, unchanged, ue.RetryAfter)
+				case upstream.ImmediateAuthFailure(ue.Kind, false):
+					// 等待时间不覆盖明确撤销的会话或账号限制。
+					s.noteAuthFailure(a, err, false, unchanged, scope)
+				}
+			}
+		} else {
+			s.noteAuthFailure(a, err, false, unchanged, scope)
+		}
+		log.Printf("travel %s: skip (travel stage=%s reason=%s%s)", label, stage, reason, detail)
+	}
+	session := s.cfg.Upstream.NewTravelSession(a, current)
+	buddy, err := session.BuddyInfo(ctx)
 	if err != nil {
-		log.Printf("travel %s: buddy-info: %v", logfmt.Label(a.UID, a.Nickname), err)
+		fail("info", err)
 		return
 	}
 	if buddy == nil {
-		s.travelAdopt(a)
+		fail("info", upstream.ErrBuddySetup)
 		return
 	}
-	ts, err := s.cfg.Upstream.TravelStatus(a)
+	ts, err := session.Status(ctx)
 	if err != nil {
-		log.Printf("travel %s: status: %v", logfmt.Label(a.UID, a.Nickname), err)
+		fail("status", err)
+		return
+	}
+	if ts.BuddyID != 0 && ts.BuddyID != buddy.ID {
+		log.Printf("travel %s: skip (travel stage=status reason=mismatch)", label)
 		return
 	}
 	switch ts.State {
-	case travelStateArrived:
-		s.travelClaim(a, ts)
-	case travelStateIdle:
-		s.travelDepart(a, ts)
 	case travelStateTraveling:
-		log.Printf("travel %s: skip (traveling record=%d)", logfmt.Label(a.UID, a.Nickname), ts.RecordID)
-	default:
-		log.Printf("travel %s: skip (unknown state %q)", logfmt.Label(a.UID, a.Nickname), ts.State)
-	}
-}
-
-// travelDepart 空闲且未达当日上限时派出（每日 1 次，自然日 00:00 CST 重置）。
-func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) {
-	if ts.DailyLimitReached {
-		log.Printf("travel %s: skip (daily limit reached)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("travel %s: skip (traveling record=%d)", label, ts.RecordID)
 		return
+	case travelStateIdle:
+		if *ts.DailyLimitReached {
+			log.Printf("travel %s: skip (daily limit reached)", label)
+			return
+		}
+		if err := session.CheckConfig(ctx, travelLocationID); err != nil {
+			fail("config", err)
+			return
+		}
+		if err := session.Depart(ctx, travelLocationID); err != nil {
+			fail("depart", err)
+			return
+		}
+		log.Printf("travel %s: depart ok location=%d", label, travelLocationID)
+	case travelStateArrived:
+		if ts.RecordID <= 0 {
+			log.Printf("travel %s: claim skipped (arrived but no record_id)", label)
+			return
+		}
+		if err := session.CheckConfig(ctx, 0); err != nil {
+			fail("config", err)
+			return
+		}
+		reward, err := session.Claim(ctx, ts.RecordID)
+		if err != nil {
+			fail("claim", err)
+			return
+		}
+		log.Printf("travel %s: claim ok record=%d reward=%d", label, ts.RecordID, reward)
 	}
-	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
-		log.Printf("travel %s: depart: %v", logfmt.Label(a.UID, a.Nickname), err)
-		return
-	}
-	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.Nickname), travelLocationID)
-}
-
-// travelClaim 到站领奖（必须带 record_id）。
-func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) {
-	if ts.RecordID == 0 {
-		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.Nickname))
-		return
-	}
-	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
-	if err != nil {
-		log.Printf("travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.Nickname), ts.RecordID, err)
-		return
-	}
-	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.Nickname), ts.RecordID, reward)
-}
-
-// travelAdopt 旅行巡检时领养：受 adoptTriedToday 当日防抖约束。
-func (s *Scheduler) travelAdopt(a *auth.Auth) {
-	s.adoptBuddy(a, false)
-}
-
-// travelAdoptForce 活跃上报补满对话量后领养：豁免 adoptTriedToday 当日防抖。
-// 背景：旅行排程 09 点已领养且因对话量未达 skip，10 点活跃上报 5 连发把
-// 对话量补满——此时是「门槛刚达成」的新状态，不算对上游重试轰炸，放行重试。
-// 有猫账号 BuddyInfo 非空时直接跳过（不重复领养）。
-func (s *Scheduler) travelAdoptForce(a *auth.Auth) {
-	if a.IsGlobal() {
-		return // D4 门控：国际版任务中心没有 first_buddy / chat_5，不发起领养调用
-	}
-	buddy, err := s.cfg.Upstream.BuddyInfo(a)
-	if err != nil {
-		log.Printf("activity %s: buddy-info: %v", logfmt.Label(a.UID, a.Nickname), err)
-		return
-	}
-	if buddy != nil {
-		return // 已有猫，无需领养
-	}
-	s.adoptBuddy(a, true) // force=true 豁免当日防抖
-}
-
-// adoptBuddy 无猫时领养：先同意协议（幂等）再 buddy/first。
-// conversation 门槛未达标（HTTP 400 first_buddy task not completed yet）属预期行为，
-// 记一次当日已试后静默跳过，不再重试。force=true 时豁免当日防抖（活跃上报补满对话量后重试）。
-func (s *Scheduler) adoptBuddy(a *auth.Auth, force bool) {
-	if !force && s.adoptTriedToday(a.UID) {
-		return
-	}
-	if err := s.cfg.Upstream.BuddyAgreement(a); err != nil {
-		log.Printf("travel %s: agreement: %v", logfmt.Label(a.UID, a.Nickname), err)
-		return
-	}
-	err := s.cfg.Upstream.BuddyFirst(a)
-	switch {
-	case err == nil:
-		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.Nickname))
-	case upstream.IsBuddyTaskIncomplete(err):
-		s.markAdoptTried(a.UID)
-		log.Printf("travel %s: adopt skipped (conversation threshold not reached, retry tomorrow)", logfmt.Label(a.UID, a.Nickname))
-	default:
-		log.Printf("travel %s: adopt: %v", logfmt.Label(a.UID, a.Nickname), err)
-	}
-}
-
-// adoptTriedToday 该账号当日是否已判定领养门槛未达。
-func (s *Scheduler) adoptTriedToday(uid string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.adoptTried[uid] == travelDay(time.Now())
-}
-
-// markAdoptTried 记录该账号当日已尝试领养且未过门槛。
-func (s *Scheduler) markAdoptTried(uid string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.adoptTried[uid] = travelDay(time.Now())
 }

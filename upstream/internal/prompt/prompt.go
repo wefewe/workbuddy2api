@@ -12,10 +12,13 @@
 package prompt
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 // Degraded 降级提示词：误报处理用，刻意极简中性。
@@ -28,6 +31,8 @@ import (
 // 以前回落到内置的 15 KB 人设，既不中性、又随二进制分发）。
 const Degraded = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
 
+const maxPromptBytes = 1 << 20
+
 // Load 按 mode 与 file 加载系统提示词文本。
 //   - file 非空 → 读文件（不存在/读失败返回 error，调用方 fail fast）；
 //   - file 空 → 返回中性兜底 Degraded（不再有内置人设文本，issue #498）。
@@ -38,9 +43,36 @@ func Load(mode, file string) (string, error) {
 	if strings.TrimSpace(file) == "" {
 		return Degraded, nil
 	}
-	raw, err := os.ReadFile(file)
+	// ConfigMap 等部署会把路径链接到实际的文本文件。允许这类路径，
+	// 但必须在打开前、打开后与读完时均为同一个普通文件。
+	before, err := os.Stat(file)
 	if err != nil {
 		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxPromptBytes {
+		return "", fmt.Errorf("prompt file %s: expected a non-empty regular file up to 1 MiB", file)
+	}
+	f, err := os.OpenFile(file, promptReadFlags, 0)
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	defer f.Close()
+	unchanged := func(info os.FileInfo) bool {
+		return info.Mode().IsRegular() && os.SameFile(before, info) &&
+			info.Size() == before.Size() && info.ModTime().Equal(before.ModTime())
+	}
+	if actual, err := f.Stat(); err != nil || !unchanged(actual) {
+		return "", fmt.Errorf("prompt file %s: changed while opening", file)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPromptBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if after, err := os.Stat(file); err != nil || !unchanged(after) || int64(len(raw)) != before.Size() {
+		return "", fmt.Errorf("prompt file %s: changed while reading", file)
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || len(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))) == 0 {
+		return "", fmt.Errorf("prompt file %s: expected non-blank UTF-8 text without NUL", file)
 	}
 	return string(raw), nil
 }

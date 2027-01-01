@@ -167,9 +167,7 @@ func TestChatRealmGlobalAbortedNoGlobalAccount(t *testing.T) {
 	}
 }
 
-// TestChatRealmGlobalDisabledEscapeHatch 逃生门：config GlobalEnabled=false 时，即便默认
-// 开启（auth.Realm() 判 global 账号），也没有 global 上游可路由，请求回落 CN 路径（200，
-// 不崩溃、不泄漏 global 凭据）。
+// 国际版关闭时没有可用的国际版上游。不能把原凭据发往国内版路径。
 func TestChatRealmGlobalDisabledEscapeHatch(t *testing.T) {
 	cf := newRealmFake(t)
 	cf.up.GlobalEnabled = false
@@ -181,13 +179,13 @@ func TestChatRealmGlobalDisabledEscapeHatch(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"global:gpt-5.4","messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("global disabled escape hatch: code=%d want 200 (routes CN path)", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("global disabled: code=%d want 503", rec.Code)
 	}
 	cf.mu.Lock()
 	gotPath := cf.path
 	cf.mu.Unlock()
-	if gotPath != "/v2/chat/completions" {
-		t.Errorf("global disabled escape hatch: path=%q want CN /v2/chat/completions", gotPath)
+	if gotPath != "" {
+		t.Errorf("disabled client sent credentials on %q", gotPath)
 	}
 }

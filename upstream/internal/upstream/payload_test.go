@@ -416,3 +416,40 @@ func TestNormalizeToolPatterns(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeStopParameter(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want any
+		has  bool
+	}{
+		{name: "string becomes singleton array", in: `"stop":"\n\n"`, want: []any{"\n\n"}, has: true},
+		{name: "empty string removed", in: `"stop":""`, want: nil, has: false},
+		{name: "array preserved", in: `"stop":["a","b"]`, want: []any{"a", "b"}, has: true},
+		{name: "null preserved", in: `"stop":null`, want: nil, has: true},
+		{name: "missing unchanged", in: ``, want: nil, has: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"m","messages":[]`
+			if tc.in != "" {
+				body += "," + tc.in
+			}
+			body += `}`
+			out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
+			var obj map[string]any
+			if err := json.Unmarshal(out, &obj); err != nil {
+				t.Fatal(err)
+			}
+			got, has := obj["stop"]
+			if has != tc.has {
+				t.Fatalf("has stop=%v, want %v; body=%s", has, tc.has, out)
+			}
+			if tc.has && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("stop=%#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
