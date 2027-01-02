@@ -238,6 +238,38 @@ func TestChatBadParamsRotatesWithoutPenalty(t *testing.T) {
 	}
 }
 
+// TestChatBadParamsWithRetryDisabledFailsFast 上游明确 retry_policy.retry=false
+// 的 11101 是请求体问题：首遇即 400 透传，不轮转、不罚账号（issue #577）。
+func TestChatBadParamsWithRetryDisabledFailsFast(t *testing.T) {
+	calls := 0
+	raw := `{"code":11101,"msg":"Unmarshal chat params failed with error: json: cannot unmarshal string into Go struct field Request.stop of type []string","retry_policy":{"retry":false}}`
+	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
+		calls++
+		return 400, raw, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[],"stop":"\n\n"}`)))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d body=%s want 400", rec.Code, rec.Body)
+	}
+	if calls != 1 {
+		t.Fatalf("upstream calls=%d want 1 (no rotation)", calls)
+	}
+	if !assertJSONErrorCode(t, rec.Body.String(), "invalid_request") {
+		t.Fatalf("body=%s want invalid_request error code", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "cannot unmarshal string") {
+		t.Fatalf("body=%s should preserve upstream detail", rec.Body)
+	}
+	st, _ := p.Status("u1")
+	if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 {
+		t.Fatalf("request parameter error must not penalize account: %+v", st)
+	}
+}
+
 // TestChatAllBadParams503CarriesUpstreamBody 全部账号都 11101 时 503 文案必须包含
 // 上游原始 11101 信息（不再是空洞的 no_healthy_account）。
 // 现状即透传 lastErr.Error()（含上游 body），本测试把它锁定为回归。
@@ -389,7 +421,7 @@ func TestChatStreamPassthrough(t *testing.T) {
 	}
 }
 
-func TestChatRotatesOnHardCredit(t *testing.T) {
+func TestChatStopsOnHardCredit(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls[authz]++
@@ -409,11 +441,8 @@ func TestChatRotatesOnHardCredit(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v", calls)
+	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
 	}
 	st, _ := p.Status("bad")
 	if !st.Cooling || st.Reason == "" {
@@ -446,11 +475,8 @@ func TestChatSoftCoolsOnRateLimitBody(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
+	if rec.Code != 429 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
 	}
 	st, _ := p.Status("bad")
 	if !st.Cooling || st.CoolKind != "soft_rate" {
@@ -473,12 +499,7 @@ func TestChatSoftCoolsOnRateLimitBody(t *testing.T) {
 	}
 }
 
-// TestChatAccountFault11140Disables 账号级授权封禁（11140 request illegal，实测为
-// global 账号 auth_forbidden 风控）：软冷却到期也不会自动恢复（需重新 OAuth 登录），
-// 到期后重新选号只会再撞 403 浪费轮换——故**硬禁用**（不在池中参与选号），同一请求
-// 轮换到下一个号、后续请求直接跳过。
-// 修复前 Classify 对 403+request illegal 归 ErrClient → applyErrorPolicy 走 default
-// 只换号不罚，坏号留在可用池反复被选中刷风控；软冷却列后来只是临时止血，到期复发。
+// 明确请求非法时处理当前账号，不把同一请求再发给另一个账号。
 func TestChatAccountFault11140Disables(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -500,12 +521,8 @@ func TestChatAccountFault11140Disables(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	// 坏号只打一次即被禁用并轮换到 good：无无限重试。
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
+	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
 	}
 	st, _ := p.Status("bad")
 	if !st.Disabled {
@@ -533,11 +550,8 @@ func TestChatAccountFault11140Disables(t *testing.T) {
 	}
 }
 
-// TestChatAccountFault14017Rotates 配额未激活（14017 trial not activated，实测 global
-// 新账号 register 未完成）同样纳入轮换：坏号冷却、轮换到下一号、不再被重复选中。
-// 与 11140（硬禁用）区分的关键：14017 属于 register 未完成，完善 register 后可能
-// 自动恢复——所以**保持软冷却**，不禁用（禁用会让用户补完 register 后仍无法用）。
-func TestChatAccountFault14017Rotates(t *testing.T) {
+// 14017 配额未激活，保留软冷却，不禁用或重发本次请求。
+func TestChatAccountFault14017StopsDispatch(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls[authz]++
@@ -557,11 +571,8 @@ func TestChatAccountFault14017Rotates(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
+	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
 	}
 
 	// 14017 保持软冷却（软 45s），不得硬禁用——register 完善后自动恢复（区别于 11140）。
@@ -800,7 +811,7 @@ func TestNewHandlerSoftCooldownDefault(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
+	if rec.Code != 429 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
 	st, _ := p.Status("bad")
@@ -933,7 +944,7 @@ func TestChatHardCreditCooldownUntilNextDay4AM(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
+	if rec.Code != 503 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
 	st, ok := p.Status("bad")
@@ -951,7 +962,7 @@ func TestChatHardCreditCooldownUntilNextDay4AM(t *testing.T) {
 	if d := time.Until(st.Until); d <= 0 || d > 28*time.Hour {
 		t.Errorf("until %v not within (0,28h]: %v", st.Until, d)
 	}
-	// 立即换号成功：good 被选中。
+	// 未派发的账号保持原状态。
 	stGood, _ := p.Status("good")
 	if stGood.Cooling || stGood.Disabled {
 		t.Errorf("good should stay healthy: %+v", stGood)
@@ -974,7 +985,7 @@ func TestChat429Code14018UsesHardCreditCooldown(t *testing.T) {
 	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != http.StatusOK {
+	if rec.Code != 503 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	st, ok := p.Status("bad")
@@ -1016,8 +1027,8 @@ func TestChat6004ModelResetCoolsToParsedTime(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after rotate to good)", rec.Code, rec.Body)
+	if rec.Code != 429 || calls != 1 {
+		t.Fatalf("rate limit must stop dispatch: status=%d calls=%d", rec.Code, calls)
 	}
 	// bad 已进入 6004 模型级冷却：模型级台账含 glm-5.3 + 该模型独立截止 ≈ reset。
 	st, _ := p.Status("bad")
@@ -1045,17 +1056,17 @@ func TestChat6004ModelResetCoolsToParsedTime(t *testing.T) {
 	}
 }
 
-// TestChat429ReportsEarliestReset 多号同时限流时返回**最早**恢复的那条原文（issue #403）。
-//
-// 整池在最早那个号重置时就能服务；用最后轮到的号的时间会让客户端白等一整个周期。
-func TestChat429ReportsEarliestReset(t *testing.T) {
+// 429 应保留本次请求的等待依据，不能探测其他账号推测恢复时间。
+func TestChat429ReportsOriginalReset(t *testing.T) {
 	early := time.Now().Add(5 * time.Minute)
 	late := time.Now().Add(2 * time.Hour)
 	fmtTS := func(at time.Time) string {
 		return at.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05")
 	}
 	earlyTS, lateTS := fmtTS(early), fmtTS(late)
+	calls := 0
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
 		if authz == "Bearer at-a" {
 			return 429, `{"code":6004,"msg":"将在 ` + earlyTS + ` UTC+8 重置","requestId":"a"}`, false
 		}
@@ -1065,13 +1076,15 @@ func TestChat429ReportsEarliestReset(t *testing.T) {
 		&auth.Auth{UID: "a", AccessToken: "at-a", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "b", AccessToken: "at-b", ExpiresAt: 9999999999},
 	)
+	p.SetCredits("a", 2000)
+	p.SetCredits("b", 1000)
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("code=%d body=%s (want 429)", rec.Code, rec.Body)
+	if rec.Code != 429 || calls != 1 || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("status=%d calls=%d retry=%q", rec.Code, calls, rec.Header().Get("Retry-After"))
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, earlyTS) {
@@ -1082,8 +1095,9 @@ func TestChat429ReportsEarliestReset(t *testing.T) {
 	}
 }
 
-// TestChat6004WithoutResetFallsBackToBackoff 6004 无时间文案 → 退回 600s 基数软冷却
-// （现状不变）。
+// TestChat6004WithoutResetFallsBackToBackoff 6004 无时间文案 → 仍只锁该模型，
+// 按模型级有界退避（注入 soft 基数 60s 起），不得连带冷却账号其它模型。
+// 当前请求保持上游 0107 的 stop-replay 语义（不换号重发）。
 func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
 	var calls int
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -1103,16 +1117,25 @@ func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	if rec.Code != 429 || calls != 1 {
+		t.Fatalf("rate limit must stop dispatch: status=%d calls=%d", rec.Code, calls)
 	}
 	st, _ := p.Status("bad")
-	if !st.Cooling || st.CoolKind != "soft_rate" {
-		t.Fatalf("bad should be soft cooling: %+v", st)
+	if st.Cooling || st.CoolKind != "" || !st.Until.IsZero() {
+		t.Fatalf("6004 without reset must not cool the whole account: %+v", st)
 	}
-	// 冷却时长 = 注入 soft 基数(60s)，非解析时间（无重置文案）。
-	if st.CoolRemaining <= 0 || st.CoolRemaining > 60 {
-		t.Errorf("cool_remaining_sec=%d want ~60 (soft base, not parsed)", st.CoolRemaining)
+	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Model != "glm-5.3" {
+		t.Fatalf("bad should have a model-scoped 6004 ledger row: %+v", st.RateLimitedModels)
+	}
+	if d := st.RateLimitedModels[0].Until.Sub(time.Now()); d <= 30*time.Second || d > 75*time.Second {
+		t.Errorf("model cool deadline=%v want ~60s (soft base, not parsed)", st.RateLimitedModels[0].Until)
+	}
+	// 其它模型仍可选到 bad（模型级豁免）；同模型跳过 bad。
+	if got := p.PickExcludingForRealm(map[string]bool{"good": true}, "hy3-x", ""); got == nil || got.UID != "bad" {
+		t.Fatalf("other model should remain available on bad, got %+v", got)
+	}
+	if got := p.PickExcludingForRealm(nil, "glm-5.3", ""); got == nil || got.UID != "good" {
+		t.Fatalf("same model must skip model-limited bad, got %+v", got)
 	}
 }
 
@@ -1763,12 +1786,8 @@ func TestStatusRateLimitedModelsLedger(t *testing.T) {
 	// 未命中测试账号（u2 也被限流）也会带台账——但只断言 u1（被选中的号）即验证端到端。
 }
 
-// TestChatAllRateLimitedPassesThroughUpstream 端到端（error-passthrough）：全部账号都命中
-// 上游限流（400 + 速限文案，非 429 状态码）时，末端错误映射为 OpenAI 风格
-// 429 rate_limit_exceeded（限流语义保持），但 error.message **透传上游 body 原文**——
-// code/msg/requestId 原样保留，客户端必须能看到真实上游错误以便排查，不再规范化成
-// 固定文案（任务书：上游错误码/账号语义允许泄露给客户端）。
-func TestChatAllRateLimitedPassesThroughUpstream(t *testing.T) {
+// 业务限流透传原始错误，只冷却实际被拒绝的账号。
+func TestChatRateLimitedPassesThroughUpstream(t *testing.T) {
 	const raw = `{"code":11140,"msg":"The model provider is rate-limiting requests. Please wait a moment and try again.","requestId":"req-abc-123"}`
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 400, raw, false
@@ -1803,11 +1822,14 @@ func TestChatAllRateLimitedPassesThroughUpstream(t *testing.T) {
 	if !strings.Contains(e.Error.Message, "req-abc-123") {
 		t.Errorf("requestId must be preserved in message: %s", e.Error.Message)
 	}
-	// 两个号都被限流冷却（换号过程完整跑完仍无健康号）。
-	for _, uid := range []string{"u1", "u2"} {
-		if st, _ := p.Status(uid); !st.Cooling || st.CoolKind != "soft_rate" {
-			t.Errorf("%s should be soft_rate cooling: %+v", uid, st)
+	cooling := 0
+	for _, st := range p.List() {
+		if st.Cooling && st.CoolKind == "soft_rate" {
+			cooling++
 		}
+	}
+	if cooling != 1 {
+		t.Fatalf("soft-cooled %d accounts, want 1", cooling)
 	}
 }
 
@@ -1993,78 +2015,33 @@ func TestStatusRequiresAuth(t *testing.T) {
 	}
 }
 
-// TestContentBlockedTriggersDegradedRetry passthrough 模式下首请求 400（11128 文案）
-// → 降级重试（Degraded）→ 200，客户端无感。验证第二次出站 body 为 Degraded。
-func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
-	// 记录每次出站请求体，断言第二次为 Degraded 文本。
-	var bodies [][]byte
-	up := &upstream.Client{
-		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			raw, _ := io.ReadAll(r.Body)
-			bodies = append(bodies, raw)
-			// 首次（body 含原始 system）返回 400 内容拦截；后续返回 200。
-			if len(bodies) == 1 {
-				return &http.Response{
-					StatusCode: 400,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"code":11128,"msg":"blocked by security policy"}`)),
-				}, nil
+// 拒绝不触发本次重发，也不会重写之后其它请求的提示词。
+func TestContentBlockedDoesNotRewriteSubsequentRequests(t *testing.T) {
+	for _, mode := range []string{"passthrough", "append", "custom"} {
+		t.Run(mode, func(t *testing.T) {
+			var bodies [][]byte
+			up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
+				if call == 1 {
+					return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
+				}
+				return 200, sseOK, true
+			})
+			p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
+			h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: mode, PromptText: "policy-test-prompt"})
+			for i, expected := range []int{400, 200} {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+					strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"client-test-prompt"},{"role":"user","content":"hi"}]}`)))
+				if rec.Code != expected || len(bodies) != i+1 {
+					t.Fatalf("request %d: status=%d calls=%d", i, rec.Code, len(bodies))
+				}
+				body := string(bodies[i])
+				if strings.Contains(body, "client-test-prompt") != (mode != "custom") ||
+					strings.Contains(body, "policy-test-prompt") != (mode != "passthrough") {
+					t.Fatalf("changed prompt semantics for request %d: %s", i, body)
+				}
 			}
-			return &http.Response{
-				StatusCode: 200,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader(sseOK)),
-			}, nil
-		})},
-		ChatBaseCN: "https://fake.example",
-	}
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
-
-	req := httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
-	}
-	// 第二次出站 body 的 messages 头部 system 内容应为 Degraded 文本。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
-	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("second body should not contain original system: %s", bodies[1])
-	}
-}
-
-// TestContentBlockedStickyDegraded 降级后新请求直达 Degraded（不再先撞 400）。
-func TestContentBlockedStickyDegraded(t *testing.T) {
-	var firstCall bool
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		if !firstCall {
-			firstCall = true
-			return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
-		}
-		return 200, sseOK, true
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
-
-	// 首请求触发降级 → 200。
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"x"},{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("first req code=%d", rec.Code)
-	}
-	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
-	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
-	// 用 degrade.Active() 直接断言粘性生效。
-	if !h.degrade.Active() {
-		t.Fatal("degrade should be active after trigger")
+		})
 	}
 }
 
@@ -2092,13 +2069,10 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
 		t.Errorf("want upstream raw body passthrough in message: %s", body)
 	}
-	if h.degrade.Active() {
-		t.Error("degrade should NOT be active in custom mode")
-	}
 }
 
 // TestContentBlockedDoesNotPenalizeAccount ErrContentBlocked 不罚账号（无冷却/熔断/NoteError），
-// 且 passthrough 降级重试后第二次仍拦 → 立即 400 content_blocked（不轮转），
+// 直接回 400 content_blocked，
 // message 透传上游 code/msg 原文（error-passthrough）。
 func TestContentBlockedDoesNotPenalizeAccount(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -2127,9 +2101,7 @@ func TestContentBlockedDoesNotPenalizeAccount(t *testing.T) {
 	}
 }
 
-// TestContentBlockedSecondHitReturns400 passthrough 首遇降级重试、第二次仍拦 → 立即 400
-// content_blocked：**不轮转**（多账号池也只打一次）、**不罚账号**、防火墙文案不含账号/错误码。
-func TestContentBlockedSecondHitReturns400(t *testing.T) {
+func TestContentBlockedFirstHitReturns400(t *testing.T) {
 	calls := 0
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -2152,12 +2124,11 @@ func TestContentBlockedSecondHitReturns400(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`)))
 
-	// passthrough 首遇（body 含原始 system）→ 降级重试一次；第二次仍拦 → 立即 400，不轮转。
 	if rec.Code != 400 {
 		t.Fatalf("code=%d want 400 body=%s", rec.Code, rec.Body)
 	}
-	if calls != 2 {
-		t.Errorf("want exactly 2 upstream calls (first 400 + one degraded retry, then stop), got %d", calls)
+	if calls != 1 {
+		t.Fatalf("want 1 upstream call, got %d", calls)
 	}
 	body := rec.Body.String()
 	if !assertJSONErrorCode(t, body, "content_blocked") {
@@ -2466,21 +2437,12 @@ func TestNewHandlerPromptDefaultPassthrough(t *testing.T) {
 	}
 }
 
-// TestContentBlockedCustomIgnoresActiveDegrade 显式 custom 模式在降级期仍走自有提示词、
-// 不参与降级：先人为触发 degrade.Active()（模拟 passthrough 首遇后进入降级期），
-// 再发 custom 请求 → 出站 body 为自有提示词而非 Degraded，且仍不经降级重试。
-//
-// 相交矩阵关键格：degrade gate 是 Handler 级全局状态（handler.go:69），passthrough
-// 请求可能在不经意间把整实例带入降级期。守卫在 handler.go:450-455 的 if/elseif 结构：
-// custom 分支恒优先，Active() 只在 passthrough 分支才被求值 → custom 请求永远
-// 命不中降级分支。此测试把该行为锁死，防未来重构把两分支合并后 custom 被降级期带偏。
-func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
+func TestContentBlockedCustomModeUsesConfiguredSystem(t *testing.T) {
 	var sentBodies [][]byte
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(r.Body)
 			sentBodies = append(sentBodies, raw)
-			// 全部返回 200：本测试只论「custom 请求在降级期内的出站体」，不涉及重试。
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -2492,12 +2454,6 @@ func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	const customSys = "我是网关自有提示词"
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: customSys})
-
-	// 人为把降级门拨到激活态（模拟 passthrough 首遇 400 后进入降级期）。
-	h.degrade.Trigger()
-	if !h.degrade.Active() {
-		t.Fatal("precondition: degrade gate should be active after Trigger")
-	}
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -2644,43 +2600,7 @@ func TestHandlerAppendEndToEnd(t *testing.T) {
 	}
 }
 
-// TestHandlerAppendDegradedActiveReplaces C2：降级期 append 退化为 replace(Degraded)——
-// 原始 system 不在场、Degraded 在场（降级矩阵第三行）。
-func TestHandlerAppendDegradedActiveReplaces(t *testing.T) {
-	var bodies [][]byte
-	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
-		return 200, sseOK, true
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "append", PromptText: "网关人格"})
-	h.degrade.Trigger() // 预置降级期（模拟 append 首遇后进入降级窗口）
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[
-			{"role":"system","content":"原始指纹"},
-			{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if len(bodies) != 1 {
-		t.Fatalf("want 1 upstream call (direct to Degraded), got %d", len(bodies))
-	}
-	out := string(bodies[0])
-	if !strings.Contains(out, prompt.Degraded) {
-		t.Errorf("body should contain Degraded: %s", out)
-	}
-	if strings.Contains(out, "原始指纹") {
-		t.Errorf("original system must be REMOVED in degraded append (replace fallback): %s", out)
-	}
-	if strings.Contains(out, "网关人格") {
-		t.Errorf("append PromptText should NOT be used in degraded window: %s", out)
-	}
-}
-
-// TestHandlerAppendContentBlockedTriggersDegrade C3：首遇 400 content-blocked
-// → Trigger + 同请求以 Degraded-replace 重试成功；degradeGate.Active()。
-func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
+func TestHandlerAppendContentBlockedStopsDispatch(t *testing.T) {
 	var bodies [][]byte
 	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
 		if call == 1 {
@@ -2696,31 +2616,16 @@ func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[
 			{"role":"system","content":"原始指纹"},
 			{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("want 2 upstream calls, got %d", len(bodies))
+	if rec.Code != 400 || len(bodies) != 1 {
+		t.Fatalf("want one refusal: status=%d calls=%d", rec.Code, len(bodies))
 	}
 	// 首次出站是 append 语义（原始 system 在场 + GW 在场）。
 	if !strings.Contains(string(bodies[0]), "原始指纹") || !strings.Contains(string(bodies[0]), "网关人格") {
 		t.Errorf("first body should be append semantics: %s", bodies[0])
 	}
-	// 重试出站是 replace(Degraded)（原始 system 移除）。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("retry body should contain Degraded: %s", bodies[1])
-	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("retry body should not contain original system: %s", bodies[1])
-	}
-	if !h.degrade.Active() {
-		t.Error("degrade should be active after content-blocked trigger in append mode")
-	}
 }
 
-// TestHandlerAppendContentBlockedSecondFailPassthrough C4：两次 content-blocked
-// → 客户端收 400 + 上游原文（既有透传路径复用）。
-func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
+func TestHandlerAppendContentBlockedPassthrough(t *testing.T) {
 	var bodies [][]byte
 	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
 		return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
@@ -2734,7 +2639,7 @@ func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
 			{"role":"system","content":"x"},
 			{"role":"user","content":"hi"}]}`)))
 	if rec.Code != 400 {
-		t.Fatalf("code=%d want 400 (second content-blocked passthrough)", rec.Code)
+		t.Fatalf("code=%d want 400", rec.Code)
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, `"code":"content_blocked"`) {
@@ -2744,8 +2649,8 @@ func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
 		t.Errorf("want upstream raw body passthrough: %s", body)
 	}
-	if len(bodies) != 2 {
-		t.Errorf("want 2 upstream calls (first + one degraded retry), got %d", len(bodies))
+	if len(bodies) != 1 {
+		t.Errorf("want one upstream call, got %d", len(bodies))
 	}
 }
 
@@ -2823,6 +2728,29 @@ func TestChatToolCallMismatchDoesNotRotateOrPenalize(t *testing.T) {
 		st, _ := p.Status(uid)
 		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.ConsecutiveFails != 0 || !st.DegradeUntil.IsZero() || st.BreakerFails != 0 || st.InFlight != 0 {
 			t.Errorf("request-level mismatch penalized or leaked lease for %s: %+v", uid, st)
+		}
+	}
+}
+
+func TestStatusExposesInferenceDirectEffectiveValue(t *testing.T) {
+	prev := upstream.InferenceDirectEnabled()
+	t.Cleanup(func() { upstream.ConfigureInferenceDirect(prev) })
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p})
+	for _, want := range []bool{true, false} {
+		upstream.ConfigureInferenceDirect(want)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := body["inference_direct"].(bool)
+		if !ok || got != want {
+			t.Fatalf("inference_direct=%v want %v", body["inference_direct"], want)
 		}
 	}
 }

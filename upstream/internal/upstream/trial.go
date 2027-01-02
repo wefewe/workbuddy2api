@@ -24,7 +24,7 @@ var trialAlreadyMarkers = []string{"code=14051", `"code":14051`}
 // 非 global → 直接报错（工具层还会再拦一道，这里是客户端侧防线）。
 // 返回 claimed：true=成功新领；false=已领过（幂等，不算失败）。
 func (c *Client) ClaimTrial(a *auth.Auth) (claimed bool, err error) {
-	if a == nil || a.Realm() != "global" {
+	if a == nil || a.NativeRealm() != "global" {
 		return false, fmt.Errorf("claim trial: only global accounts")
 	}
 	_, err = c.billingJSON(a, http.MethodPost, trialPath, nil)

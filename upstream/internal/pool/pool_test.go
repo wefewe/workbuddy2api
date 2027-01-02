@@ -441,8 +441,8 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 	p.NoteError("u1") // 触发熔断（fails→阈值1→fails=0, retryCount=1, breakerUntil 非零）
 	p.ReenableIfCredits("u1", 500)
 	st, _ := p.Status("u1")
-	if st.Reason != "" || st.Credits != 500 {
-		t.Errorf("signin should clear reason + set credits=500: %+v", st)
+	if st.CoolKind != "breaker" || st.Reason != breakerReason || st.Credits != 500 {
+		t.Errorf("signin should clear the credit hold, expose the breaker and set credits=500: %+v", st)
 	}
 	if st.Until != (time.Time{}) {
 		t.Errorf("signin should clear hard-cooling until: %+v", st.Until)
@@ -847,6 +847,10 @@ func TestCooldownHardDoesNotAdvanceSoftStreak(t *testing.T) {
 		t.Fatalf("hard cooldown must not touch soft_streak, got %d", st.SoftStreak)
 	}
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
+	if st, _ := p.Status("u1"); st.CoolKind != "hard_credit" || st.SoftStreak != 1 {
+		t.Fatalf("late soft limit must not erase the credit hold: %+v", st)
+	}
+	p.ReenableIfCredits("u1", 500)
 	wantCoolSec(t, p, "u1", 600, 3)
 }
 
@@ -902,6 +906,7 @@ func (p *Pool) forceSoftExpired(uid string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.until = time.Time{}
+		e.rateLimit = nil
 	}
 }
 
@@ -1832,7 +1837,9 @@ func TestLoadLegacyStateFile(t *testing.T) {
 	// 旧 state.json 只含 credits/until/disabled 等老字段，缺熔断/在途/成功率新字段。
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
-	legacy := `{"accounts":{"legacy":{"credits":123,"until":"2027-01-01T04:00:00+08:00","cool_kind":1,"reason":"余额不足"}}}`
+	// 保持旧格式的 +08:00 偏移，按秒生成仍在冷却期内的样本。
+	until := time.Now().In(time.FixedZone("UTC+8", 8*60*60)).Truncate(time.Second).Add(time.Hour)
+	legacy := fmt.Sprintf(`{"accounts":{"legacy":{"credits":123,"until":"%s","cool_kind":1,"reason":"余额不足"}}}`, until.Format(time.RFC3339))
 	if err := os.WriteFile(fp, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1842,7 +1849,7 @@ func TestLoadLegacyStateFile(t *testing.T) {
 	if !ok {
 		t.Fatal("legacy account should load")
 	}
-	if st.Credits != 123 || !st.Cooling || st.Reason != "余额不足" {
+	if st.Credits != 123 || !st.Cooling || st.Reason != "余额不足" || !st.Until.Equal(until) {
 		t.Errorf("legacy state misloaded: %+v", st)
 	}
 	// 运行态新字段默认零值。

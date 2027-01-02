@@ -26,6 +26,7 @@ func TestCodeOf(t *testing.T) {
 		{"HTML 拦截页", `<html><body>403</body></html>`, ""},
 		// requestId 里出现数字不该被当成业务码（只认 "code" 键）
 		{"只有 requestId", `{"requestId":"11140-abc","msg":"x"}`, ""},
+		{"errorCode 形态", `{"error":{"errorCode":6004,"msg":"rate limited"}}`, "6004"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

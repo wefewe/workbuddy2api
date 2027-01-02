@@ -2,6 +2,7 @@
 package pool
 
 import (
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -30,19 +31,26 @@ func (k CoolKind) String() string {
 // 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
 const degradeReason = "consecutive failures"
 
+const breakerReason = "upstream circuit breaker open"
+
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
 	RefreshRisk   *RefreshRiskStatus `json:"refresh_risk,omitempty"`
 	UID           string             `json:"uid"`
 	Realm         string             `json:"realm,omitempty"`
 	Nickname      string             `json:"nickname,omitempty"`
+	Priority      int                `json:"priority"`
 	Credits       int64              `json:"credits"`
+	CreditReserve int64              `json:"credit_reserve"`
 	Cooling       bool               `json:"cooling"`
 	CoolKind      string             `json:"cool_kind,omitempty"`
 	CoolRemaining int64              `json:"cool_remaining_sec,omitempty"`
 	Until         time.Time          `json:"until,omitempty"`
 	Reason        string             `json:"reason,omitempty"`
 	SoftStreak    int                `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+	// 版本配置暂不可路由，独立于账号停用和冷却。
+	RealmUnavailable bool `json:"realm_unavailable,omitempty"`
+	CacheGuardPaused bool `json:"cache_guard_paused,omitempty"`
 	// RateLimitedModels 当前仍在限额的模型列表（issue #36 限额台账）。
 	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
 	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
@@ -56,6 +64,14 @@ type Status struct {
 	ModelCosts     []ModelCostStatus `json:"model_costs,omitempty"`
 	Disabled       bool              `json:"disabled"`
 	DisabledReason string            `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
+	AuthFailures   int               `json:"auth_failures,omitempty"`   // 当前连续认证失败，重登确认后清零
+	SessionSync    bool              `json:"session_sync,omitempty"`    // 管理端支持仅复核登录的恢复接口
+	// 当前已加载会话的成功续期时间（Unix 秒）。0 表示本次登录还没有记录，
+	// 显式返回以区别于不支持此字段的版本。
+	RefreshSucceededAt int64 `json:"refresh_succeeded_at"`
+	// 仅上游明确确认成功或今日已签时记录 Unix 秒，0 表示尚无确认记录。
+	CheckinAt    int64  `json:"checkin_at"`
+	CheckinScope string `json:"checkin_scope,omitempty"` // 计费归属摘要，供面板核对当前目录
 	// ManualDisabled 运维手动停用（issue #138/#118）——与 disabled **并列独立**，
 	// 叠加态分别透出不合并（面板据此区分「系统判定坏了」与「我主动摘的」，
 	// 两种可用操作不同：前者可 revive，后者该 enable）。
@@ -108,16 +124,21 @@ type ModelCostStatus struct {
 }
 
 type entry struct {
+	cacheGuard     *cacheGuardState
+	cacheEpoch     uint64
+	fileID         string // 只保留文件名摘要，供启动时区分损坏与删除
+	billingID      string // 仅用于核对余额和模型成本的原归属
+	balanceVersion uint64 // 仅在本进程内区分相同账号的在途余额查询，持有 p.mu 时访问。
+	balanceChanged int64  // 最近一次余额变更的 Unix 纳秒，防止面板迟到的查询覆盖本地扣减。
+
 	refreshRisk *RefreshRiskState
 	a           *auth.Auth
 	credits     int64
-	// creditsExpiring 即将过期（签到时按 expiringSoon 窗口判定）的可用积分子集，
-	// 是 credits 的一部分（credits = creditsExpiring + 长期积分）。选号权重对其
-	// 额外加成：优先消耗快过期积分，避免官方活动赠送的奖励积分到期作废
-	// （issue:积分过期）。持久化（stateAccount.CreditsExpiring）：重启后到下次
-	// 签到之间第四因子（weightOf ×8）不应失忆——签到 09:00/21:00 定期刷新，
-	// 窗口外重启会丢快过期积分偏好，可能让奖励积分到期作废。
+	// 旧数据只有临期总量，仅可作为权重。新快照需等账号目录加载后才能核对。
 	creditsExpiring int64
+	creditExpiry    *expiryEstimate
+	pendingExpiry   *stateExpiry
+	zeroBalance     *knownZero
 	successCount    int64 // 累计成功
 	// errTotal 累计错误（终身累计，仅状态展示用；选号权重不消费——原「成功率」
 	// 因子已删，见 pick.weightOf 注释与 success-ema-review）。
@@ -125,7 +146,9 @@ type entry struct {
 	lastErr     time.Time // 最近一次错误时间
 	lastSuccess time.Time // 最近一次成功时间
 	coolKind    CoolKind
-	until       time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
+	until       time.Time // 当前账号级冷却。余额与上游限流可以同时生效。
+	creditWait  bool      // 配置短余额冷却时仍然使用 CoolSoft。
+	rateLimit   *accountRateLimit
 	disabled    bool
 	reason      string
 	// manualDisabled 运维手动停用（issue #138/#118）：与 disabled 并列的独立状态位。
@@ -170,6 +193,14 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	expiredAccess    *accessExpiry // 当前会话收到的明确过期信号；不写入池快照。
+	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
+	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
+	refreshAt    *int64
+	checkinAt    int64
+	checkinProof string // 仅核对该次确认，不在 /status 返回会话证明。
+	// 仅用于核对同一秒内的换发。凭证摘要仅驻留内存，不进入状态快照。
+	failedSession *auth.SessionObservation
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
@@ -212,10 +243,10 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool) 
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
+	if !e.a.RealmAllowed() || e.disabled || e.manualDisabled || e.cachePaused() || e.refreshRiskActive(now) {
 		return false
 	}
-	if !e.until.IsZero() && now.Before(e.until) {
+	if now.Before(e.accountUntil()) {
 		return false
 	}
 	if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
@@ -227,17 +258,36 @@ func (e *entry) healthy(now time.Time) bool {
 	return true
 }
 
-// modelExempt 报告账号是否处于「6004 模型级软冷却」形态：存在任一有效的 6004
-// 模型级冷却（modelCooldowns 非空），且尚未禁用、未熔断。
-// 此形态下账号仅对限流中的模型不可用，对其他模型仍可选（issue #31）。
-// 本谓词仅供探活侧使用（ServableNow/ServableForRealm）：/healthz 无请求模型
-// 上下文，用「存在豁免形态」表达"该账号还有别的模型可服务"；
-// chat 侧按请求模型细粒度判定（healthyForModel：全账号健康且该模型不在独立
-// 冷却内才放行），探活存在性语义与选号在豁免账号上口径一致。
-// 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
-func (e *entry) modelExempt() bool {
-	return len(e.modelCooldowns) > 0 &&
-		!e.disabled && !e.manualDisabled && !e.refreshRiskActive(time.Now()) && e.breakerUntil.IsZero()
+// dispatchAllowed 是普通模式兜底和发送前复核共用的最低条件。
+// 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
+func (e *entry) dispatchAllowed(now time.Time, model string) bool {
+	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.cachePaused() && !e.refreshRiskActive(now) &&
+		!e.creditCooling(now) && !e.serviceRateLimited(now) &&
+		!e.modelCooled(now, model)
+}
+
+// serviceRateLimited 报告账号是否处于服务端限流导致的账号级软冷却（包含
+// 没有 resetAt、未单独写 rateLimit 的有界退避）。只用于全冷却兜底排除：
+// 429/6004 刚拒绝过的号不能靠兜底被反复选中，但本地退避/熔断仍按原语义可探测。
+func (e *entry) serviceRateLimited(now time.Time) bool {
+	if e.rateLimit.active(now) != nil {
+		return true
+	}
+	if e.creditCooling(now) || !now.Before(e.until) || e.coolKind != CoolSoft {
+		return false
+	}
+	// 只认 CooldownSoftRate 写入的限流 reason（"429 rate limit" / "429 rate limit
+	// (retry-after)" / "waf 403 block (retry-after)"）；普通 Cooldown(CoolSoft, "x")
+	// 和旧测试的 "429" 仍按本地退避允许兜底。
+	return serviceRateReason(e.reason)
+}
+
+func serviceRateReason(reason string) bool {
+	switch reason {
+	case "429 rate limit", "429 rate limit (retry-after)", "waf 403 block", "waf 403 block (retry-after)":
+		return true
+	}
+	return strings.HasPrefix(reason, "429 rate limit (")
 }
 
 // modelCooled 报告账号对指定 model 是否正处 6004 模型级冷却（该模型的独立冷却未过期）。
@@ -310,9 +360,20 @@ func (e *entry) pruneExpiredModelCooldowns(now time.Time) {
 		return
 	}
 	for m, mc := range e.modelCooldowns {
-		if !mc.active(now) {
-			delete(e.modelCooldowns, m)
+		if mc.active(now) {
+			continue
 		}
+		// 无 reset 的 6004 指数退避：过期后保留最多 1 小时墓碑（RateStreak 不丢），
+		// 让下一次 6004 能续上指数；有权威 ResetAt 的条目或其它负缓存到期即删。
+		if mc.RateBackoff && mc.RateStreak > 0 && now.Sub(mc.deadline()) <= time.Hour {
+			// Keep the expired deadline so persistence/restore can enforce the
+			// same one-hour tombstone retention; only clear display fields.
+			mc.ResetAt = time.Time{}
+			mc.Reason = ""
+			e.modelCooldowns[m] = mc
+			continue
+		}
+		delete(e.modelCooldowns, m)
 	}
 }
 
@@ -352,6 +413,10 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
+	FileID    string `json:"file_id,omitempty"`
+	BillingID string `json:"billing_scope,omitempty"`
+
+	CacheGuard  *cacheGuardState  `json:"cache_guard,omitempty"`
 	RefreshRisk *RefreshRiskState `json:"refresh_risk,omitempty"`
 	Credits     int64             `json:"credits"`
 	Disabled    bool              `json:"disabled"`
@@ -359,11 +424,13 @@ type stateAccount struct {
 	// ManualDisabled 运维手动停用（issue #138/#118）。持久化——重启保留运维意图，
 	// 这也正是该功能要解决的痛点之一（旧权宜做法改 state.json 会被 5s flush 覆盖，
 	// 入口化后无需再碰文件）。零值也显式写出（运维口径，同 err_total 注释）。
-	ManualDisabled bool      `json:"manual_disabled"`
-	ManualReason   string    `json:"manual_reason,omitempty"`
-	Until          time.Time `json:"until,omitempty"`
-	CoolKind       CoolKind  `json:"cool_kind"`
-	SuccessCount   int64     `json:"success_count,omitempty"`
+	ManualDisabled bool              `json:"manual_disabled"`
+	ManualReason   string            `json:"manual_reason,omitempty"`
+	Until          time.Time         `json:"until,omitempty"`
+	CreditWait     bool              `json:"credit_wait,omitempty"`
+	RateLimit      *accountRateLimit `json:"rate_limit,omitempty"`
+	CoolKind       CoolKind          `json:"cool_kind"`
+	SuccessCount   int64             `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	// 运维可见的运行态计数（err_total/soft_streak/session_dead_fails/credits_expiring）
@@ -380,7 +447,10 @@ type stateAccount struct {
 	// SessionDeadFails 连续 12153 计数（判定 session 死亡的进度）。持久化以保留
 	// 「重启后连续计数继续累计」——上游持续 session dead 时重启归零会重学 2 次失败。
 	// 零值也显式写出（运维口径，见 err_total 注释）。
-	SessionDeadFails int `json:"session_dead_fails"`
+	SessionDeadFails int    `json:"session_dead_fails"`
+	RefreshAt        *int64 `json:"refresh_succeeded_at,omitempty"`
+	CheckinAt        int64  `json:"checkin_at,omitempty"`
+	CheckinProof     string `json:"checkin_proof,omitempty"`
 	// ConsecutiveFails 连续失败计数（连败降权进度，见 entry.consecutiveFails）。
 	// 零值也显式写出（运维口径，同上）。
 	ConsecutiveFails int `json:"consecutive_fails"`
@@ -398,10 +468,10 @@ type stateAccount struct {
 	// 重启归零会让反复熔断只从最小退避开始。仅在 BreakerUntil 未过期时才有意义，
 	// 恢复时若 BreakerUntil 已过期则 retryCount 归零（不保留无用退避指数）。
 	RetryCount int `json:"retry_count,omitempty"`
-	// CreditsExpiring 快过期积分子集（credits 的子集）。持久化以保留第四因子
-	// （weightOf ×8）的快过期积分偏好——重启后到下次签到之间不应失忆。
-	// 零值也显式写出（运维口径，见 err_total 注释）。
-	CreditsExpiring int64 `json:"credits_expiring"`
+	// 新分桶单独保存，旧网关也不会把它当成无截止时间的权重。
+	CreditsExpiring int64        `json:"credits_expiring"`
+	CreditExpiry    *stateExpiry `json:"credit_expiry,omitempty"`
+	ZeroBalance     *knownZero   `json:"zero_balance,omitempty"`
 	// ModelCooldowns 6004 模型级独立冷却表（model → 冷却记录）。持久化：
 	// PR #96 把 6004 改成精确对齐上游重置墙钟后，单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化导致每次重启 healthyForModel 失忆、重新踩一遍
@@ -418,9 +488,12 @@ type stateAccount struct {
 // stateModelCooldown 单个 (账号, 模型) 的 6004 独立冷却持久化记录，与运行态
 // modelCooldown 同构（Until/ResetAt/Reason 字段名与语义对齐），落盘/恢复往返无损。
 type stateModelCooldown struct {
-	Until   time.Time `json:"until,omitempty"`
-	ResetAt time.Time `json:"reset_at,omitempty"`
-	Reason  string    `json:"reason,omitempty"`
+	Until       time.Time `json:"until,omitempty"`
+	ResetAt     time.Time `json:"reset_at,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	RateStreak  int       `json:"rate_streak,omitempty"`
+	RateBackoff bool      `json:"rate_backoff,omitempty"`
+	RateUntil   time.Time `json:"rate_until,omitempty"`
 }
 
 // stateModelCost 单个 (账号, 模型) 的成本观测持久化记录，与运行态 modelCostEntry
@@ -537,15 +610,41 @@ type modelCooldown struct {
 	// Hits 11102 负缓存的累计命中次数（驱动指数退避）。运行态不落盘（同 modelCost 口径：
 	// 重启后从 6h 基数重新学习）；6004 条目 Hits 恒 0。持久化来回不会写入该字段。
 	Hits int
+	// RateStreak 无重置时间的 6004 模型级限流连续次数（驱动模型级有界退避）。
+	// 与账号级 softStreak 独立：模型级限流不得影响账号其它模型的退避节奏。
+	// 持久化（stateModelCooldown.RateStreak）：重启后模型级退避不回到基数。
+	RateStreak int
+	// RateBackoff 标记该条目的 6004 冷却来自无重置时间的有界退避（而非上游给出的
+	// 权威 ResetAt）。用于 prune 后保留一个短期的过期墓碑，让下一次 6004 能续上
+	// RateStreak 指数；有权威 ResetAt 的条目到期即清，不保留退避历史。
+	RateBackoff bool
+	// RateUntil 当同一 (账号,模型) 同时有 11102 负缓存与 6004 限流时，临时保存
+	// 6004 的截止时刻，供 BlockModelClear 清除 11102 后恢复 6004 冷却；无混合态时零值。
+	RateUntil time.Time
 }
 
 // active 报告该模型的独立冷却是否仍在生效（未到恢复时刻）。
 // 只要上游权威重置墙钟 ResetAt 在未来，或冷却截止 Until 在未来，即视为仍在冷却。
 func (mc modelCooldown) active(now time.Time) bool {
-	if !mc.ResetAt.IsZero() && now.Before(mc.ResetAt) {
+	return now.Before(mc.deadline())
+}
+
+// rateActive reports an active 6004 rate-limit constraint. A mixed entry may
+// carry an active 11102/11158 block (Reason/Hits) while preserving the 6004
+// deadline in RateUntil; pure 6004 entries have Reason/RateBackoff and deadline.
+func (mc modelCooldown) rateActive(now time.Time) bool {
+	if mc.ResetAt.After(now) || mc.RateUntil.After(now) {
 		return true
 	}
-	return !mc.Until.IsZero() && now.Before(mc.Until)
+	return strings.HasPrefix(mc.Reason, "6004") && mc.active(now)
+}
+
+// deadline is the actual end of the block. Until alone may be capped.
+func (mc modelCooldown) deadline() time.Time {
+	if mc.ResetAt.After(mc.Until) {
+		return mc.ResetAt
+	}
+	return mc.Until
 }
 
 // effectiveUntil 返回当前活跃状态下对外展示的有效截止时间。
@@ -562,6 +661,10 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
 
 // stateFile 持久化格式。
 type stateFile struct {
+	CacheGuard *CacheGuardPolicy `json:"cache_guard,omitempty"`
+
+	Active   map[string][]string     `json:"active_by_realm,omitempty"`
+	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
 	Accounts map[string]stateAccount `json:"accounts"`
 }
 

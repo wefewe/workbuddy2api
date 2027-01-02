@@ -8,6 +8,7 @@ package upstream
 import (
 	"crypto/tls"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -149,23 +150,36 @@ var routes = struct {
 	mu    sync.RWMutex
 	table map[string]string
 	cache map[string]*http.Transport
+	timed map[routeTimeout]*http.Transport
 }{table: map[string]string{}, cache: map[string]*http.Transport{}}
 
 // ConfigureProxies 注入「线路名 → 代理地址」表（main 启动时调用一次；传 nil 清空）。
 func ConfigureProxies(table map[string]string) {
-	routes.mu.Lock()
-	defer routes.mu.Unlock()
-	routes.table = map[string]string{}
-	// 清缓存：地址改了必须重建连接池，否则旧代理连接会继续用
-	routes.cache = map[string]*http.Transport{}
+	clean := make(map[string]string, len(table))
 	for name, addr := range table {
 		n := strings.TrimSpace(name)
 		v := strings.TrimSpace(addr)
 		// 保留名由 TransportFor 直接处理，不能出现在线路表里（否则一个名为
 		// __direct__ 的代理线路会被静默忽略，排障时找不到原因）。
 		if n != "" && n != DirectRouteName && v != "" {
-			routes.table[n] = v
+			clean[n] = v
 		}
+	}
+	routes.mu.Lock()
+	if maps.Equal(routes.table, clean) {
+		routes.mu.Unlock()
+		return
+	}
+	old, timed := routes.cache, routes.timed
+	routes.table = clean
+	routes.cache = map[string]*http.Transport{}
+	routes.timed = nil
+	routes.mu.Unlock()
+	for _, tr := range old {
+		tr.CloseIdleConnections()
+	}
+	for _, tr := range timed {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -181,8 +195,15 @@ func RouteNames() []string {
 	return out
 }
 
-// normalizeProxyURL 归一化代理地址：`socks5h://` 与 `socks5://` 等价（Go 的 socks5
-// 拨号本身把域名交给代理解析），统一成 `socks5://`；其余 scheme 原样。
+// normalizeProxyURL 校验并归一化代理地址。
+//
+// `socks5://` 与 `socks5h://` 的 DNS 语义不同（curl 口径，issue #503）：
+//   - socks5://  → 本机解析目标域名，把 IP 交给代理（很多代理的远端 DNS 不可用）；
+//   - socks5h:// → 把域名交给代理解析。
+//
+// 因此不能再像以前那样把 socks5h 归一成 socks5（Go 标准库的 socks5 拨号本身
+// 一律远端解析，会把 socks5:// 也当成 socks5h，导致本机能解析、代理不能解析的
+// 域名全部失败）。scheme 保留原样，由 TransportFor 分别构造。
 func normalizeProxyURL(raw string) (*url.URL, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -190,17 +211,16 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(v)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy address: %w", err)
+		return nil, fmt.Errorf("invalid proxy address")
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "socks5h":
-		u.Scheme = "socks5"
-	case "socks5", "http", "https":
+	case "socks5", "socks5h", "http", "https":
+		u.Scheme = strings.ToLower(u.Scheme)
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("proxy address has no host: %q", v)
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("proxy address has no host")
 	}
 	return u, nil
 }
@@ -226,9 +246,9 @@ func TransportFor(name string) (*http.Transport, error) {
 	if !ok {
 		if known == 0 {
 			return nil, fmt.Errorf("账号绑定了出口线路 %q，但上游没有配置任何线路"+
-				"（config.json 的 proxies 段）", name)
+				"（config.json 的 proxies 段），请检查线路是否已启用", name)
 		}
-		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 里没有它）", name)
+		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 中未配置或已停用）", name)
 	}
 	if cached != nil {
 		return cached, nil
@@ -238,13 +258,44 @@ func TransportFor(name string) (*http.Transport, error) {
 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
 	}
 	tr := newTransport()
-	tr.Proxy = http.ProxyURL(u)
+	if strings.EqualFold(u.Scheme, "socks5") {
+		if _, err := socks5HostPort(u); err != nil {
+			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+		}
+		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
+		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
+		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
+		// http.Transport 用原始域名完成。
+		tr.Proxy = nil
+		tr.DialContext = newLocalSocks5Dialer(u)
+	} else {
+		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
+		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
+		if strings.EqualFold(u.Scheme, "socks5h") {
+			u2 := *u
+			u2.Scheme = "socks5"
+			tr.Proxy = http.ProxyURL(&u2)
+		} else {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
+	return cacheRouteTransport(name, addr, tr)
+}
+
+// 构造连接池时不持锁。若配置在此期间更换，不能把旧池写回新表。
+func cacheRouteTransport(name, addr string, tr *http.Transport) (*http.Transport, error) {
 	routes.mu.Lock()
+	defer routes.mu.Unlock()
+	if routes.table[name] != addr {
+		return nil, fmt.Errorf("出口线路 %q 已变更，请重试", name)
+	}
+	if cached := routes.cache[name]; cached != nil {
+		return cached, nil
+	}
 	if routes.cache == nil {
 		routes.cache = map[string]*http.Transport{}
 	}
 	routes.cache[name] = tr
-	routes.mu.Unlock()
 	return tr, nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"workbuddy2api/internal/prompt"
 )
@@ -846,5 +847,77 @@ func TestReasoningAsContentDefaultAndOverride(t *testing.T) {
 	}
 	if c.ReasoningAsContent == nil || *c.ReasoningAsContent {
 		t.Fatalf("环境变量 0 应关闭，实际 %v", c.ReasoningAsContent)
+	}
+}
+
+func TestAccountRoutingConfigParseAndHotReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"account_routing":{"strategy":"round_robin","affinity":false,"affinity_ttl_seconds":120,"failover":"fail_closed"}}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccountRoutingStrategy != "round_robin" || cfg.AccountRoutingAffinity || cfg.AccountRoutingTTL != 120*time.Second || cfg.AccountRoutingFailover != "fail_closed" {
+		t.Fatalf("unexpected routing config: %+v", cfg.AccountRouting)
+	}
+	write(`{"account_routing":{"strategy":"bogus"}}`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("invalid strategy must fail validation")
+	}
+	write(`{"account_routing":{"failover":"nope"}}`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("invalid failover must fail validation")
+	}
+}
+
+func TestInferenceDirectDefaultsOffAndReadsFileAndEnv(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.InferenceDirect {
+		t.Fatal("inference_direct must default to false (old behavior)")
+	}
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(fp, []byte(`{"upstream":{"inference_direct":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Upstream.InferenceDirect {
+		t.Fatal("inference_direct=true from config was not loaded")
+	}
+	t.Setenv("WB2A_INFERENCE_DIRECT", "false")
+	c, err = Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.InferenceDirect {
+		t.Fatal("WB2A_INFERENCE_DIRECT=false must override config")
+	}
+}
+
+func TestProxyConfigRequiresPortAndRejectsReservedName(t *testing.T) {
+	for _, body := range []string{
+		`{"proxies":{"p":"http://host"}}`,
+		`{"proxies":{"p":"socks5://host:1080","__direct__":"http://host:80"}}`,
+	} {
+		fp := filepath.Join(t.TempDir(), "c.json")
+		if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(fp); err == nil {
+			t.Fatalf("expected invalid proxy config %s to fail", body)
+		}
 	}
 }

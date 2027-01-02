@@ -61,10 +61,12 @@ type Config struct {
 
 // Router 会话粘性路由器。
 type Router struct {
-	mu      sync.RWMutex
-	entries map[string]entry
-	cfg     Config
-	stop    chan struct{}
+	mu       sync.RWMutex
+	entries  map[string]entry
+	cfg      Config
+	stop     chan struct{}
+	affinity bool
+	ttl      time.Duration
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -79,7 +81,23 @@ func New(cfg Config) *Router {
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = 5 * time.Minute
 	}
-	return &Router{entries: map[string]entry{}, cfg: cfg}
+	return &Router{entries: map[string]entry{}, cfg: cfg, affinity: true, ttl: cfg.TTL}
+}
+
+// SetPolicy 热更新会话亲和开关与 TTL（面板账号路由编排策略）。关闭亲和性时
+// 不再解析/写入绑定；重新开启后旧绑定若未过期仍可命中。TTL 为零时停用绑定。
+func (r *Router) SetPolicy(affinity bool, ttl time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.affinity = affinity
+	r.ttl = ttl
+}
+
+// Policy returns current affinity switch and TTL.
+func (r *Router) Policy() (bool, time.Duration) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.affinity, r.ttl
 }
 
 // StartGC 启动后台 GC goroutine（幂等）。进程退出时调 StopGC。
@@ -155,14 +173,24 @@ func (r *Router) LoadFromStore() {
 // 对其他模型仍可用（见 pool.healthyForModel 的模型级冷却豁免）。若只按账号级
 // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
 func (r *Router) ResolveForModel(key, model string) (string, bool) {
+	// Model-aware availability can refresh a catalog. Disabled affinity must
+	// not perform lookups or cause upstream work.
+	if enabled, ttl := r.Policy(); !enabled || ttl <= 0 {
+		return "", false
+	}
 	now := time.Now()
 	available := r.availableSet(model)
 
 	// ── Fast path: RLock 快查 ──────────────────────────────
 	r.mu.RLock()
+	affinity := r.affinity
+	ttl := r.ttl
 	e, found := r.entries[key]
 	r.mu.RUnlock()
-	if found && !expired(e, now, r.cfg.TTL) {
+	if !affinity || ttl <= 0 {
+		return "", false
+	}
+	if found && !expired(e, now, ttl) {
 		if available[e.uid] {
 			r.touch(key, e.uid, now)
 			return e.uid, true
@@ -173,9 +201,13 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	// ── Slow path: 写锁 re-check 后分配 ────────────────────
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.affinity || r.ttl <= 0 {
+		return "", false
+	}
+	ttl = r.ttl
 
 	// re-check：并发同 key 可能已被其他 goroutine 分配好。
-	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, r.cfg.TTL) {
+	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, ttl) {
 		if available[e2.uid] {
 			r.entries[key] = entry{uid: e2.uid, lastActive: now}
 			return e2.uid, true
@@ -231,16 +263,22 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if existed && prev.uid != uid {
 		r.cfg.Store.DelBind(key)
 	}
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	r.cfg.Store.SetBind(key, uid, ttl)
 	return uid, true
 }
 
 // touch 滚动 lastActive 并异步镜像（只在快路径命中时写最后一次）。
 func (r *Router) touch(key, uid string, now time.Time) {
 	r.mu.Lock()
-	r.entries[key] = entry{uid: uid, lastActive: now}
+	ttl := r.ttl
+	enabled := r.affinity && ttl > 0
+	if enabled {
+		r.entries[key] = entry{uid: uid, lastActive: now}
+	}
 	r.mu.Unlock()
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	if enabled {
+		r.cfg.Store.SetBind(key, uid, ttl)
+	}
 }
 
 // Bind 显式把会话 key 绑定到 uid（幂等覆盖旧值），并异步镜像到 redisstore。
@@ -252,9 +290,14 @@ func (r *Router) Bind(key, uid string) {
 	}
 	now := time.Now()
 	r.mu.Lock()
+	if !r.affinity || r.ttl <= 0 {
+		r.mu.Unlock()
+		return
+	}
 	r.entries[key] = entry{uid: uid, lastActive: now}
+	ttl := r.ttl
 	r.mu.Unlock()
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	r.cfg.Store.SetBind(key, uid, ttl)
 }
 
 // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
@@ -281,9 +324,10 @@ func (r *Router) Count() int {
 // gcOnce 清理 TTL 过期的绑定，并镜像删除。
 func (r *Router) gcOnce(now time.Time) int {
 	r.mu.Lock()
+	ttl := r.ttl
 	var expiredKeys []string
 	for key, e := range r.entries {
-		if now.Sub(e.lastActive) > r.cfg.TTL {
+		if now.Sub(e.lastActive) > ttl {
 			expiredKeys = append(expiredKeys, key)
 		}
 	}

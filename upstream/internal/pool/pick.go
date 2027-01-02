@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"time"
 
@@ -32,7 +33,7 @@ func (p *Pool) Pick(model string) *auth.Auth {
 // 此时退回最近最少使用 LRU 账号），迫使高并发请求发散，而不是全部撞同一高分账号。
 // minPickGap=0（测试用）时过滤恒通过，退化为纯加权随机。
 // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效；PickExcluding 传 ""）。
-// realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
+// realm 非空时候选过滤叠加 NativeRealm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
 // 注意：模型豁免只进 normal 选号（候选 healthy 判定）；全冷却兜底不参与模型豁免——
 // 兜底本来就是在"无任何 direct 可用"时的降级，切模型可用性已在 normal 阶段体现。
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
@@ -45,7 +46,18 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		e.pruneExpiredModelCooldowns(now)
 		e.pruneExpiredModelCosts(now)
 	}
-	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
+	realm = p.singleRealmLocked(realm)
+	if p.heldStateLocked(realm) != "" {
+		return nil
+	}
+	// Full rosters never admit a standby on a request-level retry.
+	if !p.singleAccount && p.activeLimit > 0 && len(tried) > 0 {
+		return nil
+	}
+	grow := p.canGrowLocked(realm, now)
+	realmOK := func(e *entry) bool {
+		return (realm == "" || e.a.NativeRealm() == realm) && (grow || p.permitsLocked(e))
+	}
 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
 	if reqModel != "" {
 		healthyOf = func(e *entry) bool { return realmOK(e) && e.healthyForModel(now, reqModel) }
@@ -65,11 +77,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	}
 	// 保底积分（issue #364）：优先从「积分不低于 floor」的账号里选。全部低于保底
 	// 时保留原候选，不让阈值把池子清空（宁可继续用，也不要 503）。
-	// credits == 0 视为「未知」，不参与判断（启动时余额还没同步）。
+	// 启动时尚未同步的零余额保留原有语义，已确认的零余额与其他低额账号一致。
 	if p.creditFloor > 0 {
 		above := make([]*entry, 0, len(cands))
 		for _, e := range cands {
-			if e.credits <= 0 || e.credits >= p.creditFloor {
+			if p.creditFloorOKLocked(e) {
 				above = append(above, e)
 			}
 		}
@@ -78,9 +90,29 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	if len(cands) == 0 {
+		if p.fixedAccountsLocked() {
+			return nil
+		} // 固定模式不得在全冷却时提前重试
+		// fail_closed：最高配置层没有可用/可兜底账号时明确失败，不降级到低层。
+		if p.accountFailover == "fail_closed" {
+			top := p.configuredTopPriorityLocked(realm)
+			if !p.hasDispatchableAtPriorityLocked(tried, now, realm, reqModel, top) {
+				return nil
+			}
+		}
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, now, realm)
+		best := p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
+		if best == nil {
+			return nil
+		}
+		if p.accountFailover == "fail_closed" {
+			top := p.configuredTopPriorityLocked(realm)
+			if best.PickPriority() < top {
+				return nil
+			}
+		}
+		return best
 	}
 	// top5 短名单按三因子权重降序截断（而非 credits 单纯降序）：否则闲置补偿
 	// 根本进不了短名单决策，低 credits 但久置的账号会永远排不进 top5。
@@ -88,10 +120,24 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 抽签权重共享同一基准，两个阶段权重可比（旧实现 pickWeighted 在 eligible 子集
 	// 上重取 max，全集最大 credits 号被 minPickGap 挤出后子集 max 偏小，剩余号的
 	// credits 比例整体膨胀 k=全集max/子集max，credits 项相对 idle/success 被放大）。
-	var maxCredits int64
+	var roster []*entry
+	if grow {
+		roster = slices.Clone(cands)
+	}
+	// 账号路由分层先于成本分层：先在所有健康/在途/保底候选里选出当前最高可用
+	// priority 层，再只在该层内做成本分层与权重选号。否则高优先级账号一旦被实测
+	// 收费（tier 2），低优先级的免费号会越过它被选中（fail_closed 下甚至会因
+	// bestPriority 被算成低层而直接 503），违背运营者的显式层级意图。
+	bestPriority := cands[0].a.PickPriority()
+	for _, e := range cands[1:] {
+		if pr := e.a.PickPriority(); pr > bestPriority {
+			bestPriority = pr
+		}
+	}
+	layerCands := make([]*entry, 0, len(cands))
 	for _, e := range cands {
-		if e.credits > maxCredits {
-			maxCredits = e.credits
+		if e.a.PickPriority() == bestPriority {
+			layerCands = append(layerCands, e)
 		}
 	}
 	// 权重与成本分层**各算一次、全程复用**（weighted 结构体定义见包级注释）：
@@ -109,20 +155,12 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 为什么用硬过滤而非仅排序：pickWeighted 会在候选内加权随机，只排序的话
 	// 收费号仍有机会抽中，达不到"优先免费"的语义。
 	costTier := func(e *entry) (int, float64) {
-		mc, ok := e.modelCostOf(reqModel, now)
-		if !ok {
-			return 1, 0
-		}
-		ti := mc.costTier()
-		if ti != 2 {
-			return ti, 0
-		}
-		return ti, mc.costPerReq()
+		return e.selectionCost(reqModel, now)
 	}
 	bestTier := 2
 	hasTier1 := false
 	explored := false // 本次 pick 是否切了探索层（事件日志在选中号确定后打）
-	for _, e := range cands {
+	for _, e := range layerCands {
 		if ti, _ := costTier(e); ti < bestTier {
 			bestTier = ti
 		}
@@ -139,7 +177,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// key = realm + "\x1f" + reqModel：同模型名可跨域，探索节奏按 (域, 模型)
 	// 独立；realm==""（Pick 老语义）单独成键。
 	if p.costExploreInterval > 0 && bestTier == 0 && reqModel != "" {
-		for _, e := range cands {
+		for _, e := range layerCands {
 			if ti, _ := costTier(e); ti == 1 {
 				hasTier1 = true
 				break
@@ -153,12 +191,42 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 			explored = true
 		}
 	}
-	ws := make([]weighted, 0, len(cands))
-	for _, e := range cands {
+	// 权重口径用本生效层（priority + cost tier 过滤后）最大 credits：低优先级层
+	// 即使余额更高也不能把上一层账号的 credits 权重整体缩水。无 priority 旧账号
+	// 全部同层，口径与原先一致。
+	var layerMaxCredits int64
+	for _, e := range layerCands {
+		if ti, _ := costTier(e); ti == bestTier && e.credits > layerMaxCredits {
+			layerMaxCredits = e.credits
+		}
+	}
+	ws := make([]weighted, 0, len(layerCands))
+	for _, e := range layerCands {
 		ti, ci := costTier(e)
 		if ti == bestTier {
-			ws = append(ws, weighted{e: e, w: p.weightOf(e, maxCredits, now), tier: ti, costReq: ci})
+			ws = append(ws, weighted{e: e, w: p.weightOf(e, layerMaxCredits, now), tier: ti, costReq: ci})
 		}
+	}
+	// fail_closed：仅最高配置层可接单；最高层当前无可用候选时明确失败，不降级。
+	if p.accountFailover == "fail_closed" {
+		top := p.configuredTopPriorityLocked(realm)
+		if bestPriority < top {
+			return nil
+		}
+	}
+	// 每种策略都须在同一把锁内登记活跃名册，再交给 Lease 校验。
+	finish := func(e *entry) *auth.Auth {
+		p.logExploreLocked(explored, reqModel, realm, e)
+		if grow {
+			p.growActiveLocked(e, roster)
+		}
+		return p.finishPickLocked(e, now)
+	}
+	switch p.accountStrategy {
+	case "round_robin":
+		return finish(p.pickRoundRobinLocked(ws, realm, reqModel, now))
+	case "priority_fill":
+		return finish(p.pickPriorityFillLocked(ws, now))
 	}
 	// 等权重洗牌：仅当存在权重并列（epsilon 比较，防浮点微差让洗牌静默失效）且
 	// 候选数超过 top5 时，才对 ws 做 Fisher-Yates 洗牌（且**不消耗 p.randInt64N
@@ -215,7 +283,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	var e *entry
-	if len(eligible) == 0 {
+	if len(tried) == 0 {
+		// 比较整层候选，避免临期账号仅因基础权重较小而在 Top5 被截断。
+		e = p.firstExpiringLocked(ws, now)
+	}
+	if e == nil && len(eligible) == 0 {
 		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
 		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
 		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
@@ -226,40 +298,119 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 				e = c
 			}
 		}
-	} else {
+	} else if e == nil {
 		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集，权重直接用预计算值
 	}
-	if explored {
-		// 探索事件日志（§5 可观测性）：选中号此时才确定，故在选中点打出。
-		// 毕业结果由相邻的既有日志闭环（免费号无日志、收费号走 NoteModelCost
-		// 常规路径）。
-		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
-			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+	return finish(e)
+}
+
+// logExploreLocked 在探索改道选中号确定后打一条可观测事件（见 costExplore 注释）。
+func (p *Pool) logExploreLocked(explored bool, reqModel, realm string, e *entry) {
+	if !explored {
+		return
 	}
+	log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
+		reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+}
+
+// finishPickLocked 记录本次选中的运行态并返回凭据；调用方必须已持 p.mu 写锁。
+func (p *Pool) finishPickLocked(e *entry, now time.Time) *auth.Auth {
+	p.pinLocked(e)
 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 	p.pickSeq++
 	e.usedSeq = p.pickSeq // 单调序号：保证 usedSeq 严格全序（防惊群/LRU 的权威依据）
 	return e.a
 }
 
+// pickRoundRobinLocked 在生效层内按 UID 稳定顺序轮询。跳过刚被选中（minPickGap）
+// 的候选，全部都在窗口内时回落窗口内最久未用者；游标按 realm+model 独立推进。
+func (p *Pool) pickRoundRobinLocked(ws []weighted, realm, model string, now time.Time) *entry {
+	ordered := make([]weighted, len(ws))
+	copy(ordered, ws)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].e.a.UID < ordered[j].e.a.UID })
+	key := realm + "\x1f" + model
+	cursor := p.rrCursor[key] % len(ordered)
+	var chosen *entry
+	for i := 0; i < len(ordered); i++ {
+		c := ordered[(cursor+i)%len(ordered)]
+		if now.Sub(c.e.lastUsed) >= minPickGap {
+			chosen = c.e
+			cursor = (cursor + i + 1) % len(ordered)
+			break
+		}
+	}
+	if chosen == nil {
+		// 全部刚用过：取窗口内 lastUsed 最旧者，保持轮询顺序推进。
+		idx := cursor
+		for i := 1; i < len(ordered); i++ {
+			if ordered[(cursor+i)%len(ordered)].e.usedSeq < ordered[idx].e.usedSeq {
+				idx = (cursor + i) % len(ordered)
+			}
+		}
+		chosen = ordered[idx].e
+		cursor = (idx + 1) % len(ordered)
+	}
+	// 模型名来自请求，过多不同名称不能让进程永久保留无界的游标。
+	if len(p.rrCursor) >= 4096 {
+		if _, known := p.rrCursor[key]; !known {
+			clear(p.rrCursor)
+		}
+	}
+	p.rrCursor[key] = cursor
+	return chosen
+}
+
+// pickPriorityFillLocked 同层优先填满：取手写权重最高者；同权重按 UID 稳定排序。
+// minPickGap 阻止同一瞬间并发撞同一号（在途上限由 pick 过滤的 inFlightFull 兜底）。
+func (p *Pool) pickPriorityFillLocked(ws []weighted, now time.Time) *entry {
+	ordered := make([]weighted, len(ws))
+	copy(ordered, ws)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		wi, wj := ordered[i].e.a.PickWeight(), ordered[j].e.a.PickWeight()
+		if wi != wj {
+			return wi > wj
+		}
+		return ordered[i].e.a.UID < ordered[j].e.a.UID
+	})
+	for _, c := range ordered {
+		if now.Sub(c.e.lastUsed) >= minPickGap {
+			return c.e
+		}
+	}
+	return ordered[0].e
+}
+
+// hasDispatchableAtPriorityLocked 判断指定 priority 层是否存在可兜底分派的账号。
+func (p *Pool) hasDispatchableAtPriorityLocked(tried map[string]bool, now time.Time, realm, model string, priority int) bool {
+	for uid, e := range p.byUID {
+		if tried != nil && tried[uid] {
+			continue
+		}
+		if realm != "" && e.a.NativeRealm() != realm {
+			continue
+		}
+		if e.a.PickPriority() != priority || !e.dispatchAllowed(now, model) || p.inFlightFull(e) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
-// 分级：disabled 永不参与；CoolHard（余额耗尽，等签到的号）同样排除——调了必 402，浪费轮换并产生噪音日志；
-// CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
+// 仅允许纯本地退避或熔断参与，短时余额冷却与硬余额冷却均排除。
 // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm string) *auth.Auth {
+func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string) *auth.Auth {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
 		}
-		if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
-			continue // 禁用/手动停用的账号永不参与兜底
-		}
-		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
-			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
+		if !e.dispatchAllowed(now, model) {
+			continue
 		}
 		if p.inFlightFull(e) {
 			continue
@@ -268,7 +419,13 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if exp.IsZero() {
 			continue
 		}
-		if best == nil || exp.Before(best.expiry(now)) {
+		if best == nil {
+			best = e
+			continue
+		}
+		// 全冷却兜底也只在当前最高可用 priority 层内选择，同层再接最早到期。
+		pr, bestPr := e.a.PickPriority(), best.a.PickPriority()
+		if pr > bestPr || (pr == bestPr && exp.Before(best.expiry(now))) {
 			best = e
 		}
 	}
@@ -310,6 +467,17 @@ type weighted struct {
 	w       float64
 	tier    int     // costTier 结果缓存（0 免费 / 1 无观测 / 2 收费）
 	costReq float64 // CostPerReq 缓存（tier 2 排序用；tier 0/1 恒 0）
+}
+
+func (e *entry) selectionCost(model string, now time.Time) (int, float64) {
+	mc, ok := e.modelCostOf(model, now)
+	if !ok {
+		return 1, 0
+	}
+	if tier := mc.costTier(); tier != 2 {
+		return tier, 0
+	}
+	return 2, mc.costPerReq()
 }
 
 // expiringWeight 快过期积分占比的权重系数（三因子之一，issue:积分过期）。
@@ -388,8 +556,8 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 	// 不用就作废。creditsExpiring 占总量比例越高，越应优先被消耗——把"快过期
 	// 占比"作为一个独立的强权重项（×expiringWeight），让快过期积分多的号优先选。
 	// 与成本分层（costTier 优先免费）正交：那是按"实测扣费"分层，这是按"过期紧迫度"。
-	if e.credits > 0 && e.creditsExpiring > 0 {
-		w += float64(e.creditsExpiring) / float64(e.credits) * expiringWeight
+	if expiring := p.expiringCredits(e, now); expiring > 0 {
+		w += float64(expiring) / float64(e.credits) * expiringWeight
 	}
 	// 2. 闲置补偿。
 	if e.lastUsed.IsZero() {

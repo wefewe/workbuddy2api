@@ -129,3 +129,21 @@ func TestResolveForModelPickForModelOnModelSwitch(t *testing.T) {
 		t.Errorf("换模型时回调收到的模型序列=%v，want 第二次为 limited-model", models)
 	}
 }
+
+func TestRouterSetPolicyDisablesAffinityAndUpdatesTTL(t *testing.T) {
+	r := routerWith(newCountingStore(), []string{"a1", "a2"}, time.Minute)
+	r.Bind("c1", "a1")
+	before, _ := r.Resolve("c1")
+	r.SetPolicy(false, time.Minute)
+	if uid, ok := r.Resolve("c1"); ok || uid != "" {
+		t.Fatalf("affinity off must skip sticky, got %q/%v", uid, ok)
+	}
+	r.Bind("c2", "a1")
+	if uid, ok := r.Resolve("c2"); ok || uid != "" {
+		t.Fatalf("affinity off must not bind, got %q/%v", uid, ok)
+	}
+	r.SetPolicy(true, time.Minute)
+	if got, ok := r.Resolve("c1"); !ok || got != before {
+		t.Fatalf("affinity re-enable should resume existing binding %q, got %q/%v", before, got, ok)
+	}
+}

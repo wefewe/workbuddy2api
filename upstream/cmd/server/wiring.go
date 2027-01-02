@@ -31,7 +31,7 @@ func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
 // realm 前缀拿裸模型名：成本台账与 6004 模型级冷却都以裸名记账。
 func realmAwareWeightedPick(p *pool.Pool) func(model string, candidates []string) string {
 	return func(model string, candidates []string) string {
-		_, bare := server.ResolveModel(model)
-		return p.WeightedPickAmong(candidates, bare)
+		realm, bare := server.ResolveModel(model)
+		return p.WeightedPickAmongRealm(candidates, bare, realm)
 	}
 }

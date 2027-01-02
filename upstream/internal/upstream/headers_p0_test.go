@@ -112,3 +112,27 @@ func TestAcceptHeaderStreamVsNonStream(t *testing.T) {
 		t.Errorf("refresh Accept = %q want %q", got, "application/json")
 	}
 }
+
+// TestBillingHeadersAccountStableIdentity billing 域必须与 chat 使用同一组
+// 账号级设备身份头（X-Machine-ID / X-Session-ID）。缺了它们，同一个 token
+// 在 chat 与 billing 两条路上就是两种设备形态。
+func TestBillingHeadersAccountStableIdentity(t *testing.T) {
+	a := &auth.Auth{AccessToken: "at", UID: "billing-u1"}
+	c := &Client{}
+
+	chatReq := mustRequest(t)
+	c.ChatHeaders(chatReq, a, "", ChatMeta{})
+	billReq := mustRequest(t)
+	c.BillingHeaders(billReq, a)
+
+	for _, h := range []string{"X-Machine-ID", "X-Session-ID"} {
+		chatVal := chatReq.Header.Get(h)
+		billVal := billReq.Header.Get(h)
+		if billVal == "" {
+			t.Errorf("billing %s empty; want account-stable value", h)
+		}
+		if billVal != chatVal {
+			t.Errorf("billing %s = %q, chat = %q; want identical", h, billVal, chatVal)
+		}
+	}
+}

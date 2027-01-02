@@ -17,11 +17,11 @@ import "time"
 // 正是连败兜底的目标形态。带权威分类的错误（429/WAF/402/5xx/12153/11140/11102）
 // 各有「知道原因的惩罚」（冷却/熔断/禁用/负缓存），不喂本计数器——惩罚已存在，
 // 再喂连败是重复计罚（任务书纪律：两机制并存取更长者，不叠加）。
-func (p *Pool) NoteFailures(uid string) {
+func (p *Pool) NoteFailures(uid string, scope ...ReplyScope) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || !scopeMatches(e, scope) {
 		return
 	}
 	e.consecutiveFails++

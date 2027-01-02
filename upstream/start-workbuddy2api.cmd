@@ -25,9 +25,11 @@ if exist "%WB2API_PID_FILE%" (
 )
 
 if not exist "data" mkdir "data"
-powershell -NoProfile -Command "$p=Start-Process -FilePath $env:WB2API_EXE -ArgumentList '-config','config.json' -WorkingDirectory $env:WB2API_ROOT -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:WB2API_ROOT 'data\server.out.log') -RedirectStandardError (Join-Path $env:WB2API_ROOT 'data\server.err.log') -PassThru; [IO.File]::WriteAllText($env:WB2API_PID_FILE, [string]$p.Id)"
-if errorlevel 1 exit /b 1
-
-set /p WB2API_PID=<"%WB2API_PID_FILE%"
-echo WorkBuddy2API started. PID=%WB2API_PID%
-endlocal
+REM Start-Process can report a non-terminating error and return no object.
+powershell -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop';" ^
+  "$p=Start-Process -FilePath $env:WB2API_EXE -ArgumentList '-config','config.json' -WorkingDirectory $env:WB2API_ROOT -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:WB2API_ROOT 'data\server.out.log') -RedirectStandardError (Join-Path $env:WB2API_ROOT 'data\server.err.log') -PassThru;" ^
+  "if ($null -eq $p -or $p.Id -le 0) { throw 'WorkBuddy2API did not return a valid PID.' };" ^
+  "if ($p.WaitForExit(500)) { throw 'WorkBuddy2API exited during startup. See data\server.err.log.' };" ^
+  "[IO.File]::WriteAllText($env:WB2API_PID_FILE, [string]$p.Id);" ^
+  "Write-Output ('WorkBuddy2API started. PID=' + $p.Id)"
+exit /b %ERRORLEVEL%

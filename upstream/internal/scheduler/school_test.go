@@ -201,3 +201,23 @@ func TestPythonCmd(t *testing.T) {
 		t.Errorf("trim pythonCmd()=%q want /usr/bin/python3.10", got)
 	}
 }
+
+func TestBundledPythonCommands633(t *testing.T) {
+	const exe = `C:\应用 目录\WorkBuddy Manager\runtime\python.exe`
+	t.Setenv("WB2A_PYTHON", exe)
+	t.Setenv("PATH", "")
+	f := installFakeExec(t)
+	s := New(Config{})
+	for _, tc := range []struct {
+		run    func()
+		script string
+	}{
+		{s.RunSchoolNow, "scripts/school_open_day_2026.py"},
+		{s.RunCatNow, "scripts/task_runner.py"},
+	} {
+		tc.run()
+		if f.lastName != exe || len(f.lastArgs) == 0 || f.lastArgs[0] != tc.script || f.lastDir != repoRoot() {
+			t.Fatalf("bundled interpreter path or script changed: %q %v", f.lastName, f.lastArgs)
+		}
+	}
+}

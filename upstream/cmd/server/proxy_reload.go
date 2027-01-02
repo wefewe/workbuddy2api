@@ -8,69 +8,43 @@ package main
 // （不静默直连），而错误路径几乎不留日志。重启容器能解决，但每改一次线路都要求
 // 用户记得重启，不该是配置的默认成本。
 //
-// 这里与 sanitize_reload.go 同一套做法：轮询 config.json 的 mtime+size，变了就
-// 重新 Load 并整体替换线路表（ConfigureProxies 幂等，并会清空按线路缓存的连接池，
-// 地址改了不会复用旧代理连接）。解析失败只记 WARN、保留旧表——一次手误不能把
-// 正在服务的出口打空。
+// 与固定名册共用内容指纹轮询。每次只读取、验证一次配置，避免一次重载读取
+// 到两个版本的内容，或漏掉同大小且保留时间戳的原子替换。
 
 import (
 	"log"
-	"os"
-	"time"
 
+	"workbuddy2api/internal/pool"
+	"workbuddy2api/internal/session"
 	"workbuddy2api/internal/upstream"
 )
-
-// proxyWatchInterval 线路表轮询间隔：面板保存后最多这么久生效。与 auths 热加载
-// （5s）同量级；这段时间旧表仍在服务，不会因为等待热加载而中断在途请求。
-const proxyWatchInterval = 5 * time.Second
 
 // reloadProxyConfig 读一次配置并注入线路表；返回是否成功。
 func reloadProxyConfig(path string) bool {
 	cfg, err := Load(path)
 	if err != nil {
-		log.Printf("WARN: 出口线路表热重载跳过（配置读取失败）：%v", err)
+		log.Print("WARN: 出口线路表热重载跳过，保留当前配置")
 		return false
 	}
-	upstream.ConfigureProxies(cfg.Proxies)
-	names := upstream.RouteNames()
-	if len(names) > 0 {
-		log.Printf("出口线路表已热重载：%d 条（%v）", len(names), names)
-	} else {
-		log.Printf("出口线路表已热重载：未配置线路（config.json 的 proxies 段）")
-	}
+	applyProxyRoutes(cfg)
 	return true
 }
 
-// watchProxyConfig 后台轮询配置文件；stop 关闭时退出。
-func watchProxyConfig(path string, stop <-chan struct{}) {
-	if path == "" {
-		return
+func applyProxyRoutes(cfg *Config) {
+	upstream.ConfigureProxies(cfg.Proxies)
+	upstream.ConfigureInferenceDirect(cfg.Upstream.InferenceDirect)
+	log.Printf("出口线路已更新，共 %d 条，推理直连=%t", len(upstream.RouteNames()), cfg.Upstream.InferenceDirect)
+}
+
+// applyAccountRouting injects the account routing strategy/affinity policy from
+// config.json into the pool and session router (hot reloaded with the file).
+func applyAccountRouting(cfg *Config, p *pool.Pool, sess *session.Router) {
+	if p != nil {
+		p.SetDispatchPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit, cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
 	}
-	stamp := func() (int64, int64) {
-		st, err := os.Stat(path)
-		if err != nil {
-			return 0, 0
-		}
-		return st.ModTime().UnixNano(), st.Size()
+	if sess != nil {
+		sess.SetPolicy(cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL)
 	}
-	lastMod, lastSize := stamp()
-	ticker := time.NewTicker(proxyWatchInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			mod, size := stamp()
-			if mod == 0 {
-				continue // 原子替换的间隙：下轮再看
-			}
-			if mod == lastMod && size == lastSize {
-				continue
-			}
-			lastMod, lastSize = mod, size
-			reloadProxyConfig(path)
-		}
-	}
+	log.Printf("[account_routing] strategy=%s affinity=%t ttl=%s failover=%s",
+		cfg.AccountRoutingStrategy, cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL, cfg.AccountRoutingFailover)
 }

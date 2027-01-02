@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
-	"workbuddy2api/internal/pool"
 )
 
 // withWafIPWindow 注入短 IP 级判定窗（生产恒 60s；测试用 200ms 加速窗口过期验证）。
@@ -33,8 +32,7 @@ func TestWafIPGateMultiAccountTriggers(t *testing.T) {
 	if g.active() {
 		t.Fatal("single account must not activate")
 	}
-	// 第二个不同号进入窗内 → 本 call 即达阈值激活并返回 true（轮转在该次
-	// 403 后立即终止——fail-fast 生效点就是阈值命中的那次请求）。
+	// 第二个不同号进入窗内即达阈值。
 	if !g.noteWaf("u2") {
 		t.Fatalf("threshold crossing call must activate and return true")
 	}
@@ -76,10 +74,13 @@ func TestWafIPGateWindowExpiry(t *testing.T) {
 	}
 }
 
-// TestChatWafIPFailFastStopsRotation 端到端验收（任务书第 2 条）：
-// 3 个账号全部 WAF 403 → 第二个号命中即激活 IP 级状态 → 第三个号不再被调用
-// （放大倍数=1：本请求上游调用=2，远小于 MaxRotate=3 轮全打）。同时验证末端
-// 透传语义：空 body → 本地 waf_ip_blocked 可读文案（5755fe3 兜底分支）。
+func wafRequest(h *Handler) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	return rec
+}
+
+// 两个独立请求各遭一次拦截后才提示 IP 级故障。每个请求只允许一次派发。
 func TestChatWafIPFailFastStopsRotation(t *testing.T) {
 	withWafIPWindow(t, time.Minute)
 	var calls atomic.Int64
@@ -92,13 +93,17 @@ func TestChatWafIPFailFastStopsRotation(t *testing.T) {
 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "u3", AccessToken: "at3", ExpiresAt: 9999999999},
 	)
+	p.SetCredits("u1", 3000)
+	p.SetCredits("u2", 2000)
+	p.SetCredits("u3", 1000)
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	// 上游调用必须止步于 2（第二个号触发 IP 级判定即 break；u3 零调用）。
-	// MaxRotate 默认 3：非 fail-fast 路径会打满 3 次（放大倍数=3）。
+	first := wafRequest(h)
+	if first.Code != 503 || calls.Load() != 1 || h.wafIP.active() {
+		t.Fatalf("first request: code=%d calls=%d ip=%t", first.Code, calls.Load(), h.wafIP.active())
+	}
+	rec := wafRequest(h)
 	if n := calls.Load(); n != 2 {
-		t.Fatalf("upstream calls=%d want 2 (fail-fast stops rotation at threshold, u3 must not be hit)", n)
+		t.Fatalf("upstream calls=%d want 2 for two requests", n)
 	}
 	if rec.Code != 503 {
 		t.Fatalf("code=%d want 503", rec.Code)
@@ -132,17 +137,15 @@ func TestChatWafIPBodyPassthroughWhenActive(t *testing.T) {
 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
 	)
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if !strings.Contains(rec.Body.String(), "Forbidden: request blocked by WAF") {
+	wafRequest(h)
+	rec := wafRequest(h)
+	if !h.wafIP.active() || !strings.Contains(rec.Body.String(), "Forbidden: request blocked by WAF") {
 		t.Errorf("upstream body must passthrough even when IP-gate active: %s", rec.Body)
 	}
 }
 
-// TestChatWafSingleAccountStillRotates 单号 WAF 403 不触发 IP 级（窗口内只有
-// 一个号被拦）：轮转继续换到健康号成功——既有行为零回归（IP fail-fast 只在
-// 多号短窗时才接管）。
-func TestChatWafSingleAccountStillRotates(t *testing.T) {
+// 即使尚未确认 IP 拦截，首次 WAF 403 也必须停止本次请求。
+func TestChatWafSingleRefusalStopsRequest(t *testing.T) {
 	withWafIPWindow(t, time.Minute)
 	var calls atomic.Int64
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -156,14 +159,15 @@ func TestChatWafSingleAccountStillRotates(t *testing.T) {
 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
 	)
+	p.SetCredits("bad", 2000)
+	p.SetCredits("good", 1000)
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200: single-account WAF must still rotate to healthy)", rec.Code, rec.Body)
+	rec := wafRequest(h)
+	if rec.Code != 503 || h.wafIP.active() {
+		t.Fatalf("code=%d body=%s want single-account WAF refusal", rec.Code, rec.Body)
 	}
-	if n := calls.Load(); n != 2 {
-		t.Errorf("calls=%d want 2 (bad once + good once)", n)
+	if n := calls.Load(); n != 1 {
+		t.Errorf("calls=%d want 1 (do not resend)", n)
 	}
 	// bad 号软冷却不受 IP 级状态影响（未触发）。
 	st, _ := p.Status("bad")
@@ -172,10 +176,8 @@ func TestChatWafSingleAccountStillRotates(t *testing.T) {
 	}
 }
 
-// TestChatWafIPGateClearsAfterExpiryThenRotates 窗口过期解除端到端：
-// 多号短窗触发激活 → 窗口过期（200ms 注入窗）→ 后续单号 WAF 403 不再
-// fail-fast，轮转继续（IP 级状态自然解除，恢复既有轮转行为）。
-func TestChatWafIPGateClearsAfterExpiryThenRotates(t *testing.T) {
+// 窗口过期后再遭单号拦截，不再提示 IP 故障，仍然禁止重发。
+func TestChatWafIPGateClearsAfterExpiry(t *testing.T) {
 	withWafIPWindow(t, 150*time.Millisecond)
 	// 阶段一：两个号全 403 → 激活（此时两个号已软冷却）。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -185,35 +187,26 @@ func TestChatWafIPGateClearsAfterExpiryThenRotates(t *testing.T) {
 		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
 	)
+	p.SetSoftRateMax(120 * time.Millisecond)
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 503 {
-		t.Fatalf("stage1 code=%d want 503", rec.Code)
+	wafRequest(h)
+	if rec := wafRequest(h); rec.Code != 503 || !h.wafIP.active() {
+		t.Fatalf("stage1 code=%d want 503 with IP diagnostic", rec.Code)
 	}
-	// 等两个维度过期：IP 窗（150ms）+ 账号软冷却（wafCooldownBase 抖动下界 45s
-	// 太长——直接 Cooldown 0 强制解除，聚焦 IP 窗语义）。
+	// 同时等待 IP 窗和两个账号的软冷却到期。
 	time.Sleep(200 * time.Millisecond)
-	p.Cooldown("u1", pool.CoolSoft, 0, "force expiry")
-	p.Cooldown("u2", pool.CoolSoft, 0, "force expiry")
-	// 阶段二：窗口过期后单号 403（u1 bad / u2 good）→ 不 fail-fast，换到 u2 成功。
-	up2 := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		if authz == "Bearer at1" {
-			return 403, "", false
-		}
-		return 200, sseOK, true
-	})
-	h.cfg.Upstream = up2 // 复用同一 Handler/IP 状态机（验证过期解除而非新实例）
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec2.Code != 200 {
-		t.Fatalf("stage2 code=%d body=%s (want 200: expired IP gate must not fail-fast)", rec2.Code, rec2.Body)
+	if !p.ServableNow() {
+		t.Fatal("account cooldown did not expire")
+	}
+	rec2 := wafRequest(h)
+	if rec2.Code != 503 || h.wafIP.active() || !strings.Contains(rec2.Body.String(), "waf_blocked") {
+		t.Fatalf("stage2 code=%d body=%s want 503 without IP diagnostic", rec2.Code, rec2.Body)
 	}
 }
 
 // TestChatWafIPSoftCooldownUnaffected 软冷却语义不受 IP 级状态影响的隔离回归：
 // IP 级激活存在时，账号软冷却的时长/reason/softStreak 口径与既有 P0-1 完全一致
-// （IP 状态只改变轮转决策，不叠加冷却时长——两号均按 wafCooldownBase 抖动界
+// （IP 状态不叠加冷却时长——两号均按 wafCooldownBase 抖动界
 // [45s,75s] 冷却，无额外延长）。
 func TestChatWafIPSoftCooldownUnaffected(t *testing.T) {
 	withWafIPWindow(t, time.Minute)
@@ -225,9 +218,9 @@ func TestChatWafIPSoftCooldownUnaffected(t *testing.T) {
 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
 	)
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 503 {
+	wafRequest(h)
+	rec := wafRequest(h)
+	if rec.Code != 503 || !h.wafIP.active() {
 		t.Fatalf("code=%d want 503", rec.Code)
 	}
 	for _, uid := range []string{"u1", "u2"} {
