@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -45,6 +44,10 @@ func TestSkipTasksAccountSkippedByCheckin(t *testing.T) {
 	var checkins atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			_, _ = io.WriteString(w, openCheckinActivity)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/daily-checkin") {
 			checkins.Add(1)
 			_, _ = io.WriteString(w, `{"code":0}`)
@@ -105,10 +108,15 @@ func TestSkipTasksAccountStillRefreshedByKeepalive(t *testing.T) {
 	normalPath := filepath.Join(dir, "workbuddy-normal.json")
 	skipPath := filepath.Join(dir, "workbuddy-skip.json")
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "normal", AccessToken: "at", RefreshToken: "rt",
-		ExpiresAt: time.Now().Add(time.Minute).Unix(), FilePath: normalPath})
-	p.Add(&auth.Auth{UID: "skip", AccessToken: "at", RefreshToken: "rt",
-		ExpiresAt: time.Now().Add(time.Minute).Unix(), FilePath: skipPath, SkipTasks: true})
+	for _, a := range []*auth.Auth{
+		{UID: "normal", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Minute).Unix(), FilePath: normalPath},
+		{UID: "skip", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Minute).Unix(), FilePath: skipPath, SkipTasks: true},
+	} {
+		if err := a.SaveAtomic(); err != nil {
+			t.Fatal(err)
+		}
+		p.Add(a)
+	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
@@ -118,8 +126,12 @@ func TestSkipTasksAccountStillRefreshedByKeepalive(t *testing.T) {
 		t.Errorf("token refresh calls=%d want 2（skip_tasks 账号也要续期）", n)
 	}
 	for _, path := range []string{normalPath, skipPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("账号刷新后应写回文件 %s: %v", path, err)
+		raw, err := auth.ReadAuthFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, err := auth.Parse(raw); err != nil || a.AccessToken != "newat" || a.RefreshSucceededAt <= 0 {
+			t.Errorf("账号刷新后应写回新凭据 %s: %v", path, err)
 		}
 	}
 }

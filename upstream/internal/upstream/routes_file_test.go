@@ -1,8 +1,10 @@
 package upstream
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +43,46 @@ func TestLoadRoutesFromFileLoadsProxies(t *testing.T) {
 	// 线路必须真的能被解析成 Transport（账号 clientFor 会走这条路径）。
 	if _, err := TransportFor("yunserver"); err != nil {
 		t.Fatalf("TransportFor(yunserver): %v", err)
+	}
+}
+
+func TestLoadRoutesMixedProxyTable(t *testing.T) {
+	p := writeJSON(t, "config.json", `{"proxies":{
+		"basic":"http://basic.example:80",
+		"weighted":{"url":"  http://user:secret@weighted.example:80  ","weight":30},
+		"paused":{"url":"http://paused.example:80","enabled":false},
+		"legacy":{"url":"socks5://demo_{account}:secret@gw.example:10000"},
+		"encoded":"socks5://demo_%7Baccount%7D:secret@gw.example:10000",
+		"blank":{"url":"  "}
+	}}`)
+	t.Setenv("WB2A_CONFIG", p)
+	t.Cleanup(func() { ConfigureProxies(nil) })
+	var logs strings.Builder
+	names := LoadRoutesAndLog(func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) })
+	if strings.Join(names, ",") != "basic,weighted" || strings.Contains(logs.String(), "secret") {
+		t.Fatal("独立命令只应加载启用的有效线路，日志不得包含凭据")
+	}
+	for _, name := range names {
+		if tr, err := TransportFor(name); err != nil || tr == nil {
+			t.Fatalf("线路 %s 未能加载", name)
+		}
+	}
+	for _, name := range []string{"paused", "blank", "legacy", "encoded"} {
+		if tr, err := TransportFor(name); err == nil || tr != nil {
+			t.Fatalf("不可用线路 %s 不能走默认出口", name)
+		}
+	}
+}
+
+func TestLoadRoutesRejectsBadProxyFieldWithoutReplacingTable(t *testing.T) {
+	ConfigureProxies(map[string]string{"old": "http://old.example:80"})
+	t.Cleanup(func() { ConfigureProxies(nil) })
+	p := writeJSON(t, "config.json", `{"proxies":{"ok":"http://ok.example:80","bad":{"url":7}}}`)
+	if _, err := LoadRoutesFromFile(p); err == nil {
+		t.Fatal("错误类型的地址应报错")
+	}
+	if got := strings.Join(RouteNames(), ","); got != "old" {
+		t.Fatal("解析失败不应部分替换线路表")
 	}
 }
 

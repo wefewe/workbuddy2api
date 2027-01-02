@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/upstream"
 )
 
 // chatSeq 进程级请求序号。
@@ -23,6 +24,7 @@ var chatLogEnabled = true
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	line   string
 	start  time.Time
 	model  string
 	mode   string // "stream" | "sync"
@@ -41,8 +43,14 @@ type chatStat struct {
 	cacheWr   int
 	credit    float64
 	hasCredit bool
+	// noMetricCredit 用于视频复查：日志可显示台账里的 credit，但 /v1/stats
+	// 不能把同一笔 completed 扣费重复累计。
+	noMetricCredit bool
+	// task 视频任务号；异步提交与后续轮询日志靠它串起来。
+	task string
 
-	logged bool
+	logged        bool
+	reserveDenied bool // no upstream operation to correlate with a panel request
 }
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
@@ -64,7 +72,18 @@ func (s *chatStat) done() {
 	}
 	s.logged = true
 	total := time.Since(s.start)
-	logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks)
+	if s.reserveDenied {
+		// The panel records these rejections without deferred log matching.
+		// A row here could fill in another request of the same model/second.
+		recordChatMetric(s, total)
+		return
+	}
+	switch s.mode {
+	case "image", "edit", "video":
+		logMediaRow(total, s)
+	default:
+		logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks)
+	}
 	recordChatMetric(s, total)
 }
 
@@ -116,12 +135,12 @@ func (s *chatStatsReader) CacheTokens() (hit, miss, write int) {
 
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
-	line = strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(line, "data: ") {
+	payload, data := strings.CutPrefix(strings.TrimPrefix(line, "\uFEFF"), "data:")
+	if !data {
 		return
 	}
-	payload := strings.TrimPrefix(line, "data: ")
-	if payload == "[DONE]" {
+	payload = strings.TrimSpace(payload)
+	if payload == "" || payload == "[DONE]" {
 		return
 	}
 	if !s.seen {
@@ -142,26 +161,37 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
 		return
 	}
+	if upstream.HTTPError(200, nil, payload) != nil {
+		return // 错误帧不能污染之前有效帧的用量。
+	}
 	s.hasUsage = true
 	s.tokens = chunk.Usage.CompletionTokens
 	s.prompt = chunk.Usage.PromptTokens
 	s.cacheHit = chunk.Usage.PromptCacheHitTokens
 	s.cacheMiss = chunk.Usage.PromptCacheMissTokens
 	s.cacheWr = chunk.Usage.PromptCacheWriteTokens
-	if chunk.Usage.Credit != nil {
-		s.hasCredit = true
+	s.hasCredit = chunk.Usage.Credit != nil
+	if s.hasCredit {
 		s.credit = *chunk.Usage.Credit
+	} else {
+		s.credit = 0
 	}
 }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if len(s.pend) > 0 {
 		n := copy(p, s.pend)
 		s.pend = s.pend[n:]
 		return n, nil
 	}
-	line, err := s.br.ReadString('\n')
+	line, err := upstream.ReadSSELine(s.br)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
 	if line != "" {
 		s.parseSSELine(line)
 		s.pend = []byte(line)
@@ -277,5 +307,39 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status
 		logfmt.Pad(tokField, chatTokWidth),
 		logfmt.Pad(tokpsField, chatRateWidth),
 		total.Seconds(),
+	)
+}
+
+// logMediaRow 媒体请求流水行：保留模型、账号、状态，并显式带积分与视频任务号。
+func logMediaRow(total time.Duration, s *chatStat) {
+	if !chatLogEnabled {
+		return
+	}
+	seq := chatSeq.Add(1)
+	model := logfmt.Pad(logfmt.Truncate(s.model, chatModelWidth), chatModelWidth)
+	acct := logfmt.Pad(logfmt.Label(s.uid, s.nick), chatAcctWidth)
+	credit := "-"
+	if s.hasCredit {
+		credit = fmt.Sprintf("%.2f", s.credit)
+	}
+	task := s.task
+	if task == "" {
+		task = "-"
+	}
+	line := s.line
+	if line == "" {
+		line = "-"
+	}
+	fmt.Fprintf(os.Stdout, "| #%03d | %s | %s | %s | %d | %s | credit=%s | task=%s | total=%.1fs | line=%s |\n",
+		seq,
+		time.Now().Format("15:04:05"),
+		model,
+		s.mode,
+		s.status,
+		acct,
+		credit,
+		task,
+		total.Seconds(),
+		line,
 	)
 }

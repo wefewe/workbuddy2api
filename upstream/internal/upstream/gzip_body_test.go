@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"workbuddy2api/internal/auth"
 )
@@ -72,48 +71,6 @@ func TestGzipUnsupported(t *testing.T) {
 	}
 }
 
-// TestChannelBlockedReordersPaths 渠道校验记忆只对 global 提前 /console（#296 / #308）。
-//
-// CN 的 /console 不提供 deepseek-v4.1-flash 等模型：一旦把 /console 排到首位，
-// 该账号之后 10 分钟的**每个**请求都会先吃一次必然失败的 11102，进而把整池写成
-// 模型冷却。所以 CN 保持 /v2 优先，11128 由调用方按请求级处理。
-func TestChannelBlockedReordersPaths(t *testing.T) {
-	c := &Client{}
-	cn := &auth.Auth{UID: "u1"}
-	if got := c.chatPaths(cn); got[0] != chatCompletionsPath {
-		t.Fatalf("默认应 /v2 优先，got %v", got)
-	}
-	c.markChannelBlocked("u1")
-	if got := c.chatPaths(cn); got[0] != chatCompletionsPath {
-		t.Fatalf("CN 账号即使命中渠道校验也应保持 /v2 优先，got %v", got)
-	}
-	// global 命中后提前 /console（#296 的行为保留）
-	gl := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"}
-	c.markChannelBlocked("g1")
-	if got := c.chatPaths(gl); got[0] != chatConsolePath || got[1] != chatCompletionsPath {
-		t.Fatalf("global 命中渠道校验后应 /console 优先，got %v", got)
-	}
-	// 未命中的其他账号不受影响
-	if other := c.chatPaths(&auth.Auth{UID: "u2"}); other[0] != chatCompletionsPath {
-		t.Fatalf("其他账号应保持 /v2 优先，got %v", other)
-	}
-}
-
-// TestChannelBlockExpires TTL 到期后回落 /v2 主路径。
-func TestChannelBlockExpires(t *testing.T) {
-	c := &Client{}
-	c.markChannelBlocked("u1")
-	c.channelBlockedMu.Lock()
-	c.channelBlocked["u1"] = time.Now().Add(-time.Minute) // 已过期
-	c.channelBlockedMu.Unlock()
-	if c.channelBlockedFor("u1") {
-		t.Fatal("过期后不该再判为命中")
-	}
-	if got := c.chatPaths(&auth.Auth{UID: "u1"}); got[0] != chatCompletionsPath {
-		t.Fatalf("过期后应回落 /v2，got %v", got)
-	}
-}
-
 // TestIsChannelCheckMatchesPlain11128 issue #296 的现场报文（code 11128）。
 func TestIsChannelCheckMatchesPlain11128(t *testing.T) {
 	body := `{"code":11128,"msg":"request illegal","requestId":"x",` +
@@ -126,9 +83,7 @@ func TestIsChannelCheckMatchesPlain11128(t *testing.T) {
 	}
 }
 
-// TestChannelCheckResendsOnceOnBothPaths 两条路径都被渠道校验拦时，原样重发一次
-// （issue #296：上游报文自己写着「请求被拦截，请重新发送」），仍失败才返回错误。
-func TestChannelCheckResendsOnceOnBothPaths(t *testing.T) {
+func TestChannelCheckStopsAfterFirstAttempt(t *testing.T) {
 	channel := `{"code":11128,"msg":"request illegal","displayTips":{"en":"This channel verification failed"}}`
 	var calls int
 	c := testClient(func(r *http.Request) (*http.Response, error) {
@@ -137,27 +92,20 @@ func TestChannelCheckResendsOnceOnBothPaths(t *testing.T) {
 	})
 	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
 	_, _, _, err := c.ChatStream(a, []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`), "", ChatMeta{})
-	if err == nil {
-		t.Fatal("两条路径 + 重发都被拦时应返回错误")
-	}
-	// /v2 + /console + 重发 1 次 = 3 次
-	if calls != 3 {
-		t.Fatalf("calls=%d want 3（/v2、/console、重发一次）", calls)
+	if err == nil || calls != 1 {
+		t.Fatalf("calls=%d want 1 with a rejection, err=%v", calls, err)
 	}
 }
 
-// TestChannelCheckFallsBackToUncompressed 压缩请求体命中渠道校验时，先去压缩重试
-// 同一条路径（issue #303：DSH 长上下文 gzip 后稳定 11128，不压缩即 200）。
-func TestChannelCheckFallsBackToUncompressed(t *testing.T) {
-	channel := `{"code":11128,"msg":"request illegal","displayTips":{"en":"This channel verification failed"}}`
+func TestGzipCompatibilityOnlyForUnsupportedEncoding(t *testing.T) {
 	var gotEncoding []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		enc := r.Header.Get("Content-Encoding")
 		gotEncoding = append(gotEncoding, enc)
 		if enc == "gzip" {
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(channel))
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			_, _ = w.Write([]byte("unsupported content encoding"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -185,7 +133,31 @@ func TestChannelCheckFallsBackToUncompressed(t *testing.T) {
 	if len(gotEncoding) != 2 || gotEncoding[0] != "gzip" || gotEncoding[1] != "" {
 		t.Fatalf("应当先发压缩、再去压缩重试，实际 Content-Encoding 序列=%v", gotEncoding)
 	}
-	if c.channelBlockedFor("u1") {
-		t.Fatal("压缩重试成功的请求不该把账号标记成渠道受限")
+}
+
+func TestGzipNotRetriedOnPolicyOrRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, channelBody},
+		{400, `{"code":11128,"msg":"channel verification refused gzip"}`},
+		{400, `{"code":11140,"msg":"invalid json","retry_policy":{"retry":false}}`},
+		{403, ""}, {429, ""},
+	} {
+		calls := 0
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Header.Get("Content-Encoding") != "gzip" {
+				t.Fatal("unexpected uncompressed retry")
+			}
+			return jsonResp(tc.status, tc.body), nil
+		})
+		c.GzipBody = true
+		big := `{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", gzipBodyThreshold) + `"}]}`
+		_, _, _, err := c.ChatStream(&auth.Auth{UID: "u1", AccessToken: "at"}, []byte(big), "", ChatMeta{})
+		if err == nil || calls != 1 {
+			t.Fatalf("HTTP %d calls=%d err=%v", tc.status, calls, err)
+		}
 	}
 }
